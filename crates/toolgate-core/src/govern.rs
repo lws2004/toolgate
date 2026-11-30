@@ -935,8 +935,9 @@ fn process_vision(
 /// 长文采样触发阈值（§4.0a 治理时间预算）：超过即先减输入。长文嗅探本身以 50 KiB /
 /// 2000 行为阈值，故 long_text 一旦成形基本都已越过此线。
 const LONG_TEXT_SAMPLE_TRIGGER_BYTES: usize = 32 * 1024;
-/// 采样目标上限，让 summarize 输入落到 32 KiB 量级。
-const LONG_TEXT_SAMPLE_TARGET_BYTES: usize = 32 * 1024;
+/// 采样目标上限：默认确定性截取与摘要共用，12 KiB 让送模型的输入更小、
+/// 拦截层单次模型往返更快（3+2 的「2」）；默认路径仅字面截取、零模型调用（「3」）。
+const LONG_TEXT_SAMPLE_TARGET_BYTES: usize = 12 * 1024;
 /// 送模型输入语义去重的行数上限：超出只做精确行去重（无模型成本），不冒延迟风险。
 const LONG_TEXT_DEDUP_MAX_LINES: usize = 800;
 /// 语义去重的字符上限，与采样目标一致（§4.0a）。
@@ -1124,21 +1125,27 @@ fn process_long_text(
         .map(|d| d.text.clone())
         .unwrap_or_else(|| result.content.clone());
 
-    // §3.8：本地 summarize 与反向委派 summarize 谁先由 policy.slmPrefer 决定。
-    let prefer = prefer_of(req);
-    let local = || try_local_summary(slots, &model_input);
-    let deleg = || {
-        let input = json!({
-            "instruction": "把这段工具输出压成高信噪比摘要，保留关键事实、数字、路径与错误线索；不要编造。",
-            "text": model_input.clone(),
-            "totalLines": total_lines,
-        });
-        try_deleg_summary(req, delegate, input)
-    };
-    let got = if prefer.local_first() {
-        local().or_else(deleg)
+    // 3+2 长文策略：默认只做确定性截取 + 落盘指针（下方机械兜底，零模型调用）；
+    // 仅当 intent=summary（调用方明确要精读摘要）时才走本地/反向委派摘要。
+    let got = if intent == "summary" {
+        // §3.8：本地 summarize 与反向委派 summarize 谁先由 policy.slmPrefer 决定。
+        let prefer = prefer_of(req);
+        let local = || try_local_summary(slots, &model_input);
+        let deleg = || {
+            let input = json!({
+                "instruction": "把这段工具输出压成高信噪比摘要，保留关键事实、数字、路径与错误线索；不要编造。直接输出摘要正文，不要输出思考过程。",
+                "text": model_input.clone(),
+                "totalLines": total_lines,
+            });
+            try_deleg_summary(req, delegate, input)
+        };
+        if prefer.local_first() {
+            local().or_else(deleg)
+        } else {
+            deleg().or_else(local)
+        }
     } else {
-        deleg().or_else(local)
+        None
     };
     if let Some((summary, model, origin)) = got {
         let src = if origin == SlotOrigin::Local {
@@ -1200,11 +1207,15 @@ fn process_long_text(
     // 两档都不可用：机械兜底（采样 / 截断均已确定性完成，不调模型）。
     let mut body = joined.clone();
     if truncated {
-        notices.push(Notice::SlotUnavailable {
-            slot: "summarize".to_owned(),
-            fallback: SlotFallback::Mechanical,
-            reason: None,
-        });
+        // 仅当调用方明确要摘要（intent=summary）却无可用摘要档时才报不可用；
+        // 默认意图长文只做确定性截取（3+2 的「3」），不调模型，故不报。
+        if intent == "summary" {
+            notices.push(Notice::SlotUnavailable {
+                slot: "summarize".to_owned(),
+                fallback: SlotFallback::Mechanical,
+                reason: None,
+            });
+        }
         let note = if sampled {
             format!(
                 "已采样：头 + 关键行 + 尾（原 {total_lines} 行 / {}），完整原文见指针",
@@ -2280,6 +2291,7 @@ mod tests {
 ",
             );
         let mut req = req_text(&body);
+        req.intent = Some("summary".into());
         req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
@@ -2829,7 +2841,8 @@ exit code 3";
     fn long_text_over_trigger_samples_before_summary() {
         let body = long_body(1200, 44);
         assert!(body.len() > LONG_TEXT_SAMPLE_TRIGGER_BYTES);
-        let req = req_text(&body);
+        let mut req = req_text(&body);
+        req.intent = Some("summary".into());
         let slots = MockSlots {
             summary: Some("LOCAL-SUM"),
             shape: None,
@@ -2845,11 +2858,33 @@ exit code 3";
     }
 
     #[test]
+    fn default_long_text_truncates_without_model() {
+        // 3+2 的「3」：默认意图（非 summary）长文只做确定性截取 + 指针，零模型调用。
+        let body = long_body(1200, 44);
+        assert!(body.len() > LONG_TEXT_SAMPLE_TRIGGER_BYTES);
+        let req = req_text(&body); // intent 默认 raw
+        let slots = MockSlots {
+            summary: Some("LOCAL-SUM"),
+            shape: None,
+            rerank: None,
+        };
+        let resp = govern_with_slots(&req, &store("default-trunc"), Some(&slots), None);
+        assert_eq!(resp.structured_content["shape"], json!("long_text"));
+        assert_eq!(resp.structured_content["truncated"], json!(true));
+        let text = resp.content[0].text.as_deref().unwrap_or("");
+        assert!(!text.contains("LOCAL-SUM"), "默认意图不应调用摘要模型");
+        assert!(text.contains("已采样") || text.contains("已截断"));
+        assert!(!resp.meta["spillPointer"].is_null());
+        assert!(resp.structured_content["delegated"].is_null());
+    }
+
+    #[test]
     fn long_text_under_trigger_keeps_full_input() {
         // 含 ANSI 的短文本同样判 long_text，但未超 32 KiB 触发线 → 不采样、全量送模型。
         let body = format!("\u{1b}[31mred\u{1b}[0m\n{}", long_body(60, 20));
         assert!(body.len() < LONG_TEXT_SAMPLE_TRIGGER_BYTES);
-        let req = req_text(&body);
+        let mut req = req_text(&body);
+        req.intent = Some("summary".into());
         let slots = MockSlots {
             summary: Some("LOCAL-SUM"),
             shape: None,
@@ -2869,7 +2904,8 @@ exit code 3";
         lines.extend((0..3).map(|i| format!("unique tail {i}")));
         let body = lines.join("\n");
         assert!(body.len() > LONG_TEXT_SAMPLE_TRIGGER_BYTES);
-        let req = req_text(&body);
+        let mut req = req_text(&body);
+        req.intent = Some("summary".into());
         let slots = MockSlots {
             summary: Some("SUM"),
             shape: None,
@@ -2891,6 +2927,7 @@ exit code 3";
             .join("\n");
         assert!(body.len() > LONG_TEXT_SAMPLE_TRIGGER_BYTES);
         let mut req = req_text(&body);
+        req.intent = Some("summary".into());
         req.policy = Some(Policy {
             sample_embedding: Some(true),
             rerank_chunk: None,

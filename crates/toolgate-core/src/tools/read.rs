@@ -52,17 +52,45 @@ pub fn spec() -> ToolSpec {
 }
 
 pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolError> {
-    let lang = ctx.language;
-    // §17.2：文件路径先过根校验（含 ../ 与符号链接逃逸）。
-    let path = ctx.resolve_file(required_str(args, "path")?)?;
+    let (path, meta) = resolve_and_validate_path(args, ctx).await?;
 
+    // 图片分支：§10.1 前置判断 → 协商 → 槽位全空时给可行动的元信息。
+    if let Some(resp) = handle_image(args, &path, &meta, ctx).await? {
+        return Ok(resp);
+    }
+
+    // §5.3 文本路径：先按 intent 预判预热，再解码、判定与截断治理。
+    let intent = resolve_intent(args, &CompatConfig::default()).map_err(ToolError::bad_argument)?;
+    let payload = read_text(&path, &meta, intent, ctx).await?;
+
+    let (mut text_plan, text_ruling, summarized) =
+        prepare_text_plan(&path, &payload.text, intent, ctx).await?;
+    if let Some(resp) = summarized {
+        return Ok(resp);
+    }
+
+    build_text_response(
+        args,
+        &path,
+        &payload,
+        &mut text_plan,
+        text_ruling.as_ref(),
+        ctx,
+    )
+}
+
+/// 解析并校验读取路径：先过根校验（§17.2），再确认是文件而非目录。
+async fn resolve_and_validate_path(
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<(std::path::PathBuf, std::fs::Metadata), ToolError> {
+    let path = ctx.resolve_file(required_str(args, "path")?)?;
     let meta = tokio::fs::metadata(&path).await.map_err(|e| {
         ToolError::failed_with(
             crate::error::ErrorCode::PathNotFound,
             format!("无法访问 {}：{e}", path.display()),
         )
     })?;
-
     if meta.is_dir() {
         return Err(ToolError::BadArgument {
             code: crate::error::ErrorCode::BadArgument,
@@ -73,87 +101,112 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
             ],
         });
     }
+    Ok((path, meta))
+}
 
-    // 图片分支：§10.1 前置判断 → 协商 → 槽位全空时给可行动的元信息。
-    if let Some(mime) = media::detect_image_mime(&path).await? {
-        // §22.3：同一张图只读一次——判定、组装、压缩共用这份字节与尺寸，
-        // 此前 image_ruling 与 image_response 各读一遍（MB 级图片每次多付两次 IO）。
-        let bytes = tokio::fs::read(&path).await?;
-        let dims = image_pipeline::dimensions(&bytes);
-        let image_input = ImageInput {
-            path: &path,
-            bytes: &bytes,
-            dims,
-            mime: &mime,
-            meta: &meta,
-        };
-        let intent =
-            resolve_intent(args, &CompatConfig::default()).map_err(ToolError::bad_argument)?;
-        // §3.10：槽位可用性按绑定 + 能力矩阵真实判定，不硬编码（§7.3 状态要真实）。
-        let vision_available = ctx.slm.as_ref().is_some_and(|client| {
-            client.is_bound(SlotKind::Vision)
-                && client
-                    .source_for_slot(SlotKind::Vision)
-                    .map(|source| crate::capability::source_slot_usable(source, SlotKind::Vision))
-                    .unwrap_or(true)
+/// 图片分支：判定 → 协商 → 槽位全空时给可行动的元信息。非图片返回 None。
+async fn handle_image(
+    args: &Value,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    ctx: &ToolContext,
+) -> Result<Option<ToolResponse>, ToolError> {
+    let Some(mime) = media::detect_image_mime(path).await? else {
+        return Ok(None);
+    };
+    // §22.3：同一张图只读一次——判定、组装、压缩共用这份字节与尺寸，
+    // 此前 image_ruling 与 image_response 各读一遍（MB 级图片每次多付两次 IO）。
+    let bytes = tokio::fs::read(path).await?;
+    let dims = image_pipeline::dimensions(&bytes);
+    let image_input = ImageInput {
+        path,
+        bytes: &bytes,
+        dims,
+        mime: &mime,
+        meta,
+    };
+    let intent = resolve_intent(args, &CompatConfig::default()).map_err(ToolError::bad_argument)?;
+    // §3.10：槽位可用性按绑定 + 能力矩阵真实判定，不硬编码（§7.3 状态要真实）。
+    let vision_available = ctx.slm.as_ref().is_some_and(|client| {
+        client.is_bound(SlotKind::Vision)
+            && client
+                .source_for_slot(SlotKind::Vision)
+                .map(|source| crate::capability::source_slot_usable(source, SlotKind::Vision))
+                .unwrap_or(true)
+    });
+    let decide_available = ctx.slm.as_ref().is_some_and(|client| {
+        client.is_bound(SlotKind::Decide)
+            && client
+                .source_for_slot(SlotKind::Decide)
+                .map(|source| {
+                    // 图片判定需要多模态 decide：systemone 的 images 可用；
+                    // 通用 LLM 的 json 适配器不接收 images（§3.10），不能用于这里。
+                    crate::capability::source_slot_at(
+                        source,
+                        SlotKind::Decide,
+                        crate::capability::CapabilityGrade::Available,
+                    )
+                })
+                .unwrap_or(true)
+    });
+    // §5.3 图片路径 L1：auto / structured / summary 需要 image_kind 与 need_pixels。
+    let ruling = if decide_available
+        && matches!(intent, Intent::Auto | Intent::Structured | Intent::Summary)
+    {
+        image_ruling(&image_input, ctx, intent).await
+    } else {
+        None
+    };
+    let mut plan = plan_image(
+        intent,
+        ctx.upstream_vision,
+        vision_available,
+        ruling.as_ref().map(|r| &r.facts),
+    );
+    // §7.3：绑定了 decide 却拿不到判定（构建未含协议客户端或调用失败）时如实告知；
+    // 「判定缺失」与「判定为 unknown」是两回事，调用方需要能区分（§4.6 诚实）。
+    // plan_image 在判定缺位时已产 decide 告知，这里只补原因、不重复同一条。
+    fill_slot_unavailable_reasons(&mut plan.notices, ctx.slm.as_deref());
+    if ruling.is_none()
+        && matches!(intent, Intent::Auto | Intent::Structured | Intent::Summary)
+        && !plan
+            .notices
+            .iter()
+            .any(|n| matches!(n, Notice::SlotUnavailable { slot, .. } if slot == "decide"))
+    {
+        plan.notices.push(Notice::SlotUnavailable {
+            slot: "decide".to_owned(),
+            fallback: crate::notice::SlotFallback::Mechanical,
+            reason: slot_unavailable_reason(ctx.slm.as_deref(), "decide"),
         });
-        let decide_available = ctx.slm.as_ref().is_some_and(|client| {
-            client.is_bound(SlotKind::Decide)
-                && client
-                    .source_for_slot(SlotKind::Decide)
-                    .map(|source| {
-                        // 图片判定需要多模态 decide：systemone 的 images 可用；
-                        // 通用 LLM 的 json 适配器不接收 images（§3.10），不能用于这里。
-                        crate::capability::source_slot_at(
-                            source,
-                            SlotKind::Decide,
-                            crate::capability::CapabilityGrade::Available,
-                        )
-                    })
-                    .unwrap_or(true)
-        });
-        // §5.3 图片路径 L1：auto / structured / summary 需要 image_kind 与 need_pixels。
-        let ruling = if decide_available
-            && matches!(intent, Intent::Auto | Intent::Structured | Intent::Summary)
-        {
-            image_ruling(&image_input, ctx, intent).await
-        } else {
-            None
-        };
-        let mut plan = plan_image(
-            intent,
-            ctx.upstream_vision,
-            vision_available,
-            ruling.as_ref().map(|r| &r.facts),
-        );
-        // §7.3：绑定了 decide 却拿不到判定（构建未含协议客户端或调用失败）时如实告知；
-        // 「判定缺失」与「判定为 unknown」是两回事，调用方需要能区分（§4.6 诚实）。
-        // plan_image 在判定缺位时已产 decide 告知，这里只补原因、不重复同一条。
-        fill_slot_unavailable_reasons(&mut plan.notices, ctx.slm.as_deref());
-        if ruling.is_none()
-            && matches!(intent, Intent::Auto | Intent::Structured | Intent::Summary)
-            && !plan
-                .notices
-                .iter()
-                .any(|n| matches!(n, Notice::SlotUnavailable { slot, .. } if slot == "decide"))
-        {
-            plan.notices.push(Notice::SlotUnavailable {
-                slot: "decide".to_owned(),
-                fallback: crate::notice::SlotFallback::Mechanical,
-                reason: slot_unavailable_reason(ctx.slm.as_deref(), "decide"),
-            });
-        }
-        return image_response(&image_input, &plan, ctx, ruling.as_ref()).await;
     }
+    Ok(Some(
+        image_response(&image_input, &plan, ctx, ruling.as_ref()).await?,
+    ))
+}
 
+/// 文本读取结果：编码与解码症状随正文一起流转，避免响应构造堆参数。
+struct TextPayload {
+    text: String,
+    encoding_name: &'static str,
+    had_decode_errors: bool,
+    total_lines: usize,
+}
+
+/// 文本读取：按 intent 预热、解码，拦下非 UTF-16 的二进制文件。
+async fn read_text(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    intent: Intent,
+    ctx: &ToolContext,
+) -> Result<TextPayload, ToolError> {
     // §22：按 intent 的确定性预判决定要不要预热；缓存可丢弃，
     // 命中只省 IO 与解码，不改变任何返回内容（§22.6）。
-    let intent = resolve_intent(args, &CompatConfig::default()).map_err(ToolError::bad_argument)?;
     let warm_key = crate::warm::FileKey::of(meta.modified().ok(), meta.len());
     let warm_enabled = crate::warm::predict("read", intent) == crate::warm::PreheatAction::Full
         && crate::warm::should_warm(meta.len());
     let cached = if warm_enabled {
-        ctx.warm.get(&path, warm_key)
+        ctx.warm.get(path, warm_key)
     } else {
         None
     };
@@ -161,12 +214,12 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     let (bytes, encoding_name, text, had_decode_errors) = if let Some(w) = cached {
         (w.bytes, w.encoding_name, w.text, w.had_decode_errors)
     } else {
-        let bytes = tokio::fs::read(&path).await?;
+        let bytes = tokio::fs::read(path).await?;
         let encoding = crate::encoding::FileEncoding::detect(&bytes);
         let (text, had) = encoding.decode(&bytes);
         if warm_enabled {
             ctx.warm.put(
-                path.clone(),
+                path.to_path_buf(),
                 crate::warm::WarmText {
                     key: warm_key,
                     bytes: bytes.clone(),
@@ -195,11 +248,25 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
             ],
         });
     }
-
     // had_decode_errors 为真说明有字节无法在该编码下解释，
     // 此时显示内容里的替换字符不是原文，必须告知调用方。
     let total_lines = text.lines().count();
+    Ok(TextPayload {
+        text,
+        encoding_name,
+        had_decode_errors,
+        total_lines,
+    })
+}
 
+/// 文本判定与摘要编排：规划后若摘要成功即返回响应，否则降级原文。
+/// 返回 (降级后的 plan, 判定结果, 摘要响应)。
+async fn prepare_text_plan(
+    path: &Path,
+    text: &str,
+    intent: Intent,
+    ctx: &ToolContext,
+) -> Result<(TextPlan, Option<TextRuling>, Option<ToolResponse>), ToolError> {
     // §5.3 文本路径：L1 判定 + L2 协商；raw 不触发判定（不白烧一次模型调用）。
     let summarize_available = ctx.slm.as_ref().is_some_and(|client| {
         client.is_bound(SlotKind::Summarize)
@@ -218,9 +285,9 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     });
     let text_ruling = if matches!(intent, Intent::Auto | Intent::Summary | Intent::Structured)
         && text_decide_available
-        && crate::bash_path::estimate_tokens(&text) >= crate::bash_path::AUTO_SUMMARY_TOKENS
+        && crate::bash_path::estimate_tokens(text) >= crate::bash_path::AUTO_SUMMARY_TOKENS
     {
-        text_ruling(&text, intent, ctx).await
+        text_ruling(text, intent, ctx).await
     } else {
         None
     };
@@ -231,9 +298,9 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     );
     if text_plan.mode != TextMode::Raw {
         if let Some(resp) =
-            text_summarize_response(&path, &text, ctx, &text_plan, text_ruling.as_ref()).await
+            text_summarize_response(path, text, ctx, &text_plan, text_ruling.as_ref()).await
         {
-            return Ok(resp);
+            return Ok((text_plan, text_ruling, Some(resp)));
         }
         // summarize 不可用 / 调用失败：按 §3.8 退编号行原文 + 告知，不编造结构化结果。
         text_plan = TextPlan {
@@ -245,7 +312,23 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
             }],
         };
     }
+    Ok((text_plan, text_ruling, None))
+}
 
+/// 文本响应构造：切窗口、截断治理、拼告知与 meta。
+fn build_text_response(
+    args: &Value,
+    path: &Path,
+    payload: &TextPayload,
+    text_plan: &mut TextPlan,
+    text_ruling: Option<&TextRuling>,
+    ctx: &ToolContext,
+) -> Result<ToolResponse, ToolError> {
+    let lang = ctx.language;
+    let text = &payload.text;
+    let total_lines = payload.total_lines;
+    let encoding_name = payload.encoding_name;
+    let had_decode_errors = payload.had_decode_errors;
     let offset = optional_usize(args, "offset").unwrap_or(1).max(1);
     let limit = optional_usize(args, "limit");
     let with_anchor = optional_bool(args, "anchor").unwrap_or(false);
@@ -345,7 +428,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
             "lines": spill.lines,
         });
     }
-    if let Some(ruling) = &text_ruling {
+    if let Some(ruling) = text_ruling {
         out_meta["fileKind"] = json!(ruling.facts.file_kind.as_str());
         out_meta["sensitivity"] = json!(ruling.facts.sensitivity.as_str());
         if let Some(view) = ruling.facts.best_view {

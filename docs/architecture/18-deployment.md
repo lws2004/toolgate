@@ -819,14 +819,15 @@ daemon 暴露只读聚合计数，用于回答「真实会话里命中多少、�
 
 #### 反向委派（槽位借 agent 会话模型）
 
-`govern` / `pre` 的处理链需要 summarize / classify 等槽位，而部署未配本地 SLM 时，daemon **不自行出网**：它把**单条待处理内容**回投给宿主，由 agent 的会话模型完成该次增强后回填。约束三条：① 只投单条、不带会话历史（隔离微调用，§6.2）；② 出网走宿主既有模型通道，不经 toolgate 新开连接（§18.1 `agent` 来源）；③ 宿主不提供回调时按 §3.8 降级到 L0 机械治理。
+`govern` / `pre` 的处理链需要 summarize / classify 等槽位，而部署未配本地 SLM 时，daemon **不自行出网**：它把**单条待处理内容**回投给宿主，由 agent 的会话模型完成该次增强后回填。约束四条：① 只投单条、不带会话历史（隔离微调用，§6.2）；② 出网走宿主既有模型通道，不经 toolgate 新开连接（§18.1 `agent` 来源）；③ 宿主不提供回调时按 §3.8 降级到 L0 机械治理；④ toolgate 使用模型一律关闭思考——委派请求带 `options.noThinking=true`，宿主适配器不得继承会话推理档，避免思考占满输出预算导致长文摘要空返回（输出预算 512 对推理模型不足、4096 对较长样本仍偶发空返回或超时、实测 8192 才稳定；超时放宽到 50s（intent=summary 在适配器侧走 120s 档，不受长文档 30s 限制））；宿主模型若无 `off` 档（如 `auto/deepseek-v4.1-flash` 仅声明 `low`/`high`/`max`），取最低可用档 `low`，不得继承会话 `high` 档。
 
 协议（wire）：
 
 ```text
 POST <endpoint>/delegate
 请求 { "task": "vision|summarize|rerank|classify", "token": "...", "input": {...},
-       "bounds": { "maxOutputTokens": 512, "timeoutMs": 8000 } }
+       "bounds": { "maxOutputTokens": 8192, "timeoutMs": 50000 },
+       "options": { "noThinking": true } }
 响应 { "ok": true, "text": "...", "model": "..." }
      | { "ok": false, "code": "...", "message": "..." }
 ```

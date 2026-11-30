@@ -24,8 +24,8 @@ use super::{
 };
 use crate::ToolError;
 use crate::bash_path::{
-    BashDecision, BashMode, DecisionFacts, L1_QUESTION_KEYS, L1_QUESTIONS, estimate_tokens,
-    intent_tag, merge_decision, plan_bash, resolve_bash_intent, structured_facts,
+    BashDecision, BashMode, BashPlan, DecisionFacts, L1_QUESTION_KEYS, L1_QUESTIONS,
+    estimate_tokens, intent_tag, merge_decision, plan_bash, resolve_bash_intent, structured_facts,
 };
 use crate::locale::{t, tformat};
 use crate::notice::{Notice, SlotFallback, budgeted_notices};
@@ -137,46 +137,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
 
     // §5.1：结构化线性 pipeline（可选）或单命令 binary+args。每段仍是 execve，
     // 段间用 OS 管道连接——没有 shell 解析层，也就没有 shell 注入面。
-    let segments: Vec<(String, Vec<String>)> = match args.get("pipeline").and_then(Value::as_array)
-    {
-        Some(p) => {
-            if p.is_empty() {
-                return Err(ToolError::bad_argument("pipeline 不能为空数组".to_owned()));
-            }
-            let mut segs = Vec::with_capacity(p.len());
-            for (i, seg) in p.iter().enumerate() {
-                let bin = seg.get("binary").and_then(Value::as_str).ok_or_else(|| {
-                    ToolError::bad_argument(format!("pipeline 第 {} 段缺少 binary", i + 1))
-                })?;
-                reject_shell(bin)?;
-                let av: Vec<String> = seg
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .map(|v| v.as_str().unwrap_or_default().to_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                segs.push((bin.to_owned(), av));
-            }
-            segs
-        }
-        None => {
-            let binary = required_str(args, "binary")?;
-            reject_shell(binary)?;
-            let argv: Vec<String> = args
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|v| v.as_str().unwrap_or_default().to_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            vec![(binary.to_owned(), argv)]
-        }
-    };
+    let segments = parse_segments(args)?;
     // meta 与错误消息仍用第一段标识，单命令形态与旧行为一致。
     let binary = segments[0].0.clone();
     let argv = segments[0].1.clone();
@@ -193,68 +154,20 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     let (mut stdout, mut stderr, status) = exec_segments(&segments, &cwd, timeout).await?;
 
     // §5.1：stdout_to / stderr_to 把最终输出重定向到文件，返回路径而非内容。
-    let mut redirected: Vec<Value> = Vec::new();
-    if let Some(path) = &stdout_to {
-        tokio::fs::write(path, &stdout).await.map_err(|e| {
-            ToolError::failed_with(
-                crate::error::ErrorCode::IoError,
-                format!("写 stdout_to 失败：{e}"),
-            )
-        })?;
-        redirected.push(
-            json!({"stream": "stdout", "path": path.display().to_string(), "bytes": stdout.len()}),
-        );
-        stdout.clear();
-    }
-    if let Some(path) = &stderr_to {
-        tokio::fs::write(path, &stderr).await.map_err(|e| {
-            ToolError::failed_with(
-                crate::error::ErrorCode::IoError,
-                format!("写 stderr_to 失败：{e}"),
-            )
-        })?;
-        redirected.push(
-            json!({"stream": "stderr", "path": path.display().to_string(), "bytes": stderr.len()}),
-        );
-        stderr.clear();
-    }
+    let redirected = redirect_outputs(
+        stdout_to.as_deref(),
+        stderr_to.as_deref(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await?;
     let combined = merge_output(&stdout, &stderr);
     let truncation = truncate_tail(&combined, ctx.limits);
 
-    let mut body = truncation.content.clone();
-    let mut spill_meta = Value::Null;
     // §4.4b：截断告知是一个事实源、两个通道——content 有可读提示，
     // structuredContent 也必须有结构化条目，程序才能按 code 判断。
-    let mut truncation_notice: Option<Notice> = None;
-
-    if truncation.truncated {
-        let spill = ctx.spill.persist("bash", &combined)?;
-        truncation_notice = Some(Notice::Truncated {
-            kept: truncation.output_lines as u64,
-            total: truncation.total_lines as u64,
-            unit: crate::notice::TruncUnit::Lines,
-            pointer: Some(spill.path.display().to_string()),
-        });
-        body.push_str(&tformat(
-            lang,
-            "\n[输出已截断：共 {} 行 / {}，仅展示尾部 {} 行。{}]",
-            &[
-                truncation.total_lines.to_string(),
-                format_size(truncation.total_bytes),
-                truncation.output_lines.to_string(),
-                spill.hint(lang),
-            ],
-        ));
-        spill_meta = json!({
-            "path": spill.path.display().to_string(),
-            "bytes": spill.bytes,
-            "lines": spill.lines,
-        });
-    }
-
-    if body.trim().is_empty() {
-        body.push_str(&t(lang, "(无输出)"));
-    }
+    let (body, spill_meta, truncation_notice) =
+        compose_body(&truncation, &combined, lang, &ctx.spill)?;
 
     let code = status.code();
     let intent = resolve_bash_intent(args).map_err(ToolError::bad_argument)?;
@@ -290,80 +203,253 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     }
 
     // §5.1 L0.5：去重只作用于送给 decide/summarize 的模型输入，content 原文不变。
-    let mut model_body = body.clone();
-    let dedup = if plan.should_decide || plan.should_summarize {
-        crate::semantic_dedup::dedup_tail(ctx, &body).await
+    let (dedup_meta, model_body) = apply_dedup(ctx, &plan, &body).await;
+    if let Some(dedup_meta) = dedup_meta {
+        meta["dedup"] = dedup_meta;
+    }
+
+    // §5.1 L1.5：非 raw 且达到 500 token 门槛才标注；classify 不可用回退机械。
+    apply_sensitivity(ctx, &plan, &body, &mut meta, &mut notices).await;
+
+    let decision_facts = run_decision_phase(ctx, &plan, &model_body, &mut meta, &mut notices).await;
+    let summary_text =
+        run_summarize_phase(ctx, &plan, &model_body, &decision_facts, &mut notices).await;
+
+    let content = finalize_content(
+        body,
+        summary_text,
+        code,
+        &plan,
+        &decision_facts,
+        &mut meta,
+        notices,
+    );
+    Ok(ToolResponse::text(content).with_meta(meta))
+}
+
+/// 解析 binary+args 或结构化 pipeline，返回各段的 (程序名, 参数数组)。
+fn parse_segments(args: &Value) -> Result<Vec<(String, Vec<String>)>, ToolError> {
+    if let Some(p) = args.get("pipeline").and_then(Value::as_array) {
+        if p.is_empty() {
+            return Err(ToolError::bad_argument("pipeline 不能为空数组".to_owned()));
+        }
+        let mut segs = Vec::with_capacity(p.len());
+        for (i, seg) in p.iter().enumerate() {
+            let bin = seg.get("binary").and_then(Value::as_str).ok_or_else(|| {
+                ToolError::bad_argument(format!("pipeline 第 {} 段缺少 binary", i + 1))
+            })?;
+            reject_shell(bin)?;
+            segs.push((bin.to_owned(), args_array(seg)));
+        }
+        Ok(segs)
     } else {
-        None
-    };
-    if let Some(dedup) = dedup {
-        meta["dedup"] = json!({
+        let binary = required_str(args, "binary")?;
+        reject_shell(binary)?;
+        Ok(vec![(binary.to_owned(), args_array(args))])
+    }
+}
+
+/// 取 `args` 数组并逐项转字符串；非字符串项按空串处理（与旧行为一致）。
+fn args_array(value: &Value) -> Vec<String> {
+    value
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把最终 stdout/stderr 写入请求的文件，返回重定向条目并清空已写出的流。
+async fn redirect_outputs(
+    stdout_to: Option<&Path>,
+    stderr_to: Option<&Path>,
+    stdout: &mut Vec<u8>,
+    stderr: &mut Vec<u8>,
+) -> Result<Vec<Value>, ToolError> {
+    let mut redirected = Vec::new();
+    if let Some(path) = stdout_to {
+        tokio::fs::write(path, stdout.as_slice())
+            .await
+            .map_err(|e| {
+                ToolError::failed_with(
+                    crate::error::ErrorCode::IoError,
+                    format!("写 stdout_to 失败：{e}"),
+                )
+            })?;
+        redirected.push(
+            json!({"stream": "stdout", "path": path.display().to_string(), "bytes": stdout.len()}),
+        );
+        stdout.clear();
+    }
+    if let Some(path) = stderr_to {
+        tokio::fs::write(path, stderr.as_slice())
+            .await
+            .map_err(|e| {
+                ToolError::failed_with(
+                    crate::error::ErrorCode::IoError,
+                    format!("写 stderr_to 失败：{e}"),
+                )
+            })?;
+        redirected.push(
+            json!({"stream": "stderr", "path": path.display().to_string(), "bytes": stderr.len()}),
+        );
+        stderr.clear();
+    }
+    Ok(redirected)
+}
+
+/// 组装要进 content 的正文：处理截断落盘告知与空输出兜底。
+fn compose_body(
+    truncation: &crate::truncate::TruncationResult,
+    combined: &str,
+    lang: crate::locale::Language,
+    spill: &crate::spill::SpillStore,
+) -> Result<(String, Value, Option<Notice>), ToolError> {
+    let mut body = truncation.content.clone();
+    let mut spill_meta = Value::Null;
+    let mut truncation_notice = None;
+    if truncation.truncated {
+        let spill_ref = spill.persist("bash", combined)?;
+        truncation_notice = Some(Notice::Truncated {
+            kept: truncation.output_lines as u64,
+            total: truncation.total_lines as u64,
+            unit: crate::notice::TruncUnit::Lines,
+            pointer: Some(spill_ref.path.display().to_string()),
+        });
+        body.push_str(&tformat(
+            lang,
+            "\n[输出已截断：共 {} 行 / {}，仅展示尾部 {} 行。{}]",
+            &[
+                truncation.total_lines.to_string(),
+                format_size(truncation.total_bytes),
+                truncation.output_lines.to_string(),
+                spill_ref.hint(lang),
+            ],
+        ));
+        spill_meta = json!({
+            "path": spill_ref.path.display().to_string(),
+            "bytes": spill_ref.bytes,
+            "lines": spill_ref.lines,
+        });
+    }
+    if body.trim().is_empty() {
+        body.push_str(&t(lang, "(无输出)"));
+    }
+    Ok((body, spill_meta, truncation_notice))
+}
+
+/// L0.5 去重：只改写送给模型的正文，返回可写进 meta 的去重统计与去重后正文。
+async fn apply_dedup(ctx: &ToolContext, plan: &BashPlan, body: &str) -> (Option<Value>, String) {
+    let mut model_body = body.to_owned();
+    if (plan.should_decide || plan.should_summarize)
+        && let Some(dedup) = crate::semantic_dedup::dedup_tail(ctx, body).await
+    {
+        let meta = json!({
             "inputLines": dedup.stats.input_lines,
             "outputLines": dedup.stats.output_lines,
             "batches": dedup.stats.batches,
         });
         model_body = dedup.text;
+        return (Some(meta), model_body);
     }
+    (None, model_body)
+}
 
-    // §5.1 L1.5：非 raw 且达到 500 token 门槛才标注；classify 不可用回退机械。
-    if plan.mode != BashMode::Raw && estimate_tokens(&body) >= 500 {
-        let sensitivity = crate::sensitivity::assess(ctx, &body).await;
+/// L1.5 敏感度标注：非 raw 且达到 500 token 才评估，结果进 meta 与 notices。
+async fn apply_sensitivity(
+    ctx: &ToolContext,
+    plan: &BashPlan,
+    body: &str,
+    meta: &mut Value,
+    notices: &mut Vec<Notice>,
+) {
+    if plan.mode != BashMode::Raw && estimate_tokens(body) >= 500 {
+        let sensitivity = crate::sensitivity::assess(ctx, body).await;
         meta["sensitivity"] = sensitivity.to_meta();
         if let Some(level) = sensitivity.notice_level() {
             notices.push(Notice::Sensitive { level });
         }
     }
+}
 
+/// L1 判定阶段：按计划跑 decide，回填 facts / meta / 告知并返回判定事实。
+async fn run_decision_phase(
+    ctx: &ToolContext,
+    plan: &BashPlan,
+    model_body: &str,
+    meta: &mut Value,
+    notices: &mut Vec<Notice>,
+) -> DecisionFacts {
     let mut decision_facts = DecisionFacts::default();
     if plan.should_decide {
-        match run_decide(ctx, &model_body).await {
-            Some(run) => {
-                notices.extend(gate_notices(run.gate, run.decision.confidence));
-                decision_facts = DecisionFacts {
-                    error_kind: Some(run.decision.error_kind.clone()),
-                    severity: Some(run.decision.severity.clone()),
-                    // failedItems 本轮留空：§5.1 的 failedItems 语义未定义，不编造。
-                    failed_items: Vec::new(),
-                    needs_full_context: Some(run.decision.needs_full_context),
-                    confidence: Some(run.decision.confidence),
-                };
-                meta["confidence"] = json!(run.decision.confidence);
-                meta["decision"] = json!({
-                    "hasError": run.decision.has_error,
-                    "errorKind": run.decision.error_kind,
-                    "severity": run.decision.severity,
-                    "needsFullContext": run.decision.needs_full_context,
-                });
-            }
-            None => {
-                notices.push(Notice::SlotUnavailable {
-                    slot: "decide".to_owned(),
-                    fallback: SlotFallback::Mechanical,
-                    reason: ctx
-                        .slm
-                        .as_ref()
-                        .and_then(|c| c.slot_blocker(crate::slots::SlotKind::Decide)),
-                });
-            }
-        }
-    }
-
-    // §5.1：L2 摘要只在协商层判定要摘要时跑；不可用只降级并告知，工具照常工作（§7.3）。
-    let mut summary_text: Option<String> = None;
-    if plan.should_summarize {
-        match run_summarize(ctx, &model_body, &decision_facts).await {
-            Some(text) => summary_text = Some(text),
-            None => notices.push(Notice::SlotUnavailable {
-                slot: "summarize".to_owned(),
+        if let Some(run) = run_decide(ctx, model_body).await {
+            notices.extend(gate_notices(run.gate, run.decision.confidence));
+            decision_facts = DecisionFacts {
+                error_kind: Some(run.decision.error_kind.clone()),
+                severity: Some(run.decision.severity.clone()),
+                // failedItems 本轮留空：§5.1 的 failedItems 语义未定义，不编造。
+                failed_items: Vec::new(),
+                needs_full_context: Some(run.decision.needs_full_context),
+                confidence: Some(run.decision.confidence),
+            };
+            meta["confidence"] = json!(run.decision.confidence);
+            meta["decision"] = json!({
+                "hasError": run.decision.has_error,
+                "errorKind": run.decision.error_kind,
+                "severity": run.decision.severity,
+                "needsFullContext": run.decision.needs_full_context,
+            });
+        } else {
+            notices.push(Notice::SlotUnavailable {
+                slot: "decide".to_owned(),
                 fallback: SlotFallback::Mechanical,
                 reason: ctx
                     .slm
                     .as_ref()
-                    .and_then(|c| c.slot_blocker(crate::slots::SlotKind::Summarize)),
-            }),
+                    .and_then(|c| c.slot_blocker(crate::slots::SlotKind::Decide)),
+            });
         }
     }
+    decision_facts
+}
 
+/// L2 摘要阶段：按计划跑 summarize，成功返回摘要文本，不可用则追加降级告知。
+async fn run_summarize_phase(
+    ctx: &ToolContext,
+    plan: &BashPlan,
+    model_body: &str,
+    decision_facts: &DecisionFacts,
+    notices: &mut Vec<Notice>,
+) -> Option<String> {
+    if plan.should_summarize {
+        if let Some(text) = run_summarize(ctx, model_body, decision_facts).await {
+            return Some(text);
+        }
+        notices.push(Notice::SlotUnavailable {
+            slot: "summarize".to_owned(),
+            fallback: SlotFallback::Mechanical,
+            reason: ctx
+                .slm
+                .as_ref()
+                .and_then(|c| c.slot_blocker(crate::slots::SlotKind::Summarize)),
+        });
+    }
+    None
+}
+
+/// 收尾编排：摘要替换正文、告知入两个通道、structured 形态改写为事实 JSON。
+fn finalize_content(
+    body: String,
+    summary_text: Option<String>,
+    code: Option<i32>,
+    plan: &BashPlan,
+    decision_facts: &DecisionFacts,
+    meta: &mut Value,
+    notices: Vec<Notice>,
+) -> String {
     let mut content = body;
     if let Some(text) = &summary_text {
         // §5.1：摘要成功时 content 只给摘要，判定事实在 meta.decision、原文在 meta.spill，
@@ -383,11 +469,11 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> Result<ToolResponse, ToolEr
     }
     if plan.mode == BashMode::Structured {
         let spill_path = meta["spill"]["path"].as_str();
-        let facts = structured_facts(code, spill_path, &decision_facts);
+        let facts = structured_facts(code, spill_path, decision_facts);
         content = facts.to_string();
         meta["facts"] = facts;
     }
-    Ok(ToolResponse::text(content).with_meta(meta))
+    content
 }
 
 /// 执行（可多段）线性管道并返回最后一段的 stdout/stderr 与退出状态（§5.1）。

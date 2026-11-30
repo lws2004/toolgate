@@ -165,6 +165,9 @@ impl SlotClient {
         // 客户端只建一次并复用，避免每次调用重建连接池（§18.1）。
         #[cfg(feature = "external-protocols")]
         let http = reqwest::Client::builder()
+            // 首字门控（连接阶段）：服务未起/冷启未监听时快速失败，不必等满整体超时；
+            // 真正首 token 慢（prefill）由整体 timeout + 适配器侧启动预热覆盖（§18.1 / §18.7）。
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
             .build()
             .ok();

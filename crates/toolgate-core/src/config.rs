@@ -729,51 +729,10 @@ pub fn default_config_path() -> PathBuf {
 ///
 /// origin 是配置来源（通常是文件路径），用于语法错误的字段路径。
 pub fn parse_config(text: &str, origin: &str) -> Result<ResolvedConfig, ConfigErrors> {
-    // 空文件等价于空配置：无配置文件也能启动（附录 D）。
-    let root = if text.trim().is_empty() {
-        YamlValue::Null
-    } else {
-        match noyalib::from_str::<YamlValue>(text) {
-            Ok(value) => value,
-            Err(err) => {
-                return Err(ConfigErrors {
-                    items: vec![syntax_error(origin, &err)],
-                });
-            }
-        }
-    };
-
+    let root_map = parse_root_mapping(text, origin)?;
     let mut errors: Vec<ConfigError> = Vec::new();
 
-    let root_map = match root {
-        YamlValue::Null => Mapping::new(),
-        YamlValue::Mapping(map) => map,
-        other => {
-            errors.push(type_error(
-                origin,
-                &other,
-                "映射（models / slots / slm / paths）",
-            ));
-            return Err(ConfigErrors { items: errors });
-        }
-    };
-
-    // 顶层：只允许 models / slots / slm / paths（§18.9）。
-    for (key, _) in root_map.iter() {
-        if !matches!(
-            key.as_str(),
-            "models" | "slots" | "slm" | "paths" | "limits" | "spill" | "snapshot" | "logging"
-                | "isolation"
-        ) {
-            errors.push(ConfigError {
-                code: "CONFIG_UNKNOWN_FIELD".to_owned(),
-                field: key.clone(),
-                value: None,
-                expected: TOP_LEVEL_FIELDS.to_owned(),
-                fix: "该配置段本版本尚未实现，请移除该段或等待后续版本".to_owned(),
-            });
-        }
-    }
+    check_unknown_top_level_fields(&root_map, &mut errors);
 
     let models = parse_models(root_map.get("models"), &mut errors);
     let slots = parse_slots(root_map.get("slots"), &mut errors);
@@ -790,104 +749,7 @@ pub fn parse_config(text: &str, origin: &str) -> Result<ResolvedConfig, ConfigEr
         return Err(ConfigErrors { items: errors });
     }
 
-    // 语义层：slots 指向的模型必须已定义（§3.10）。
-    let model_ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    for (slot_name, model_id) in &slots {
-        if !model_ids.contains(&model_id.as_str()) {
-            errors.push(ConfigError {
-                code: "CONFIG_UNKNOWN_MODEL".to_owned(),
-                field: format!("slots.{slot_name}"),
-                value: Some(model_id.clone()),
-                expected: "已定义的模型 id".to_owned(),
-                fix: "在 models 里定义该模型，或把这里改成已存在的模型 id".to_owned(),
-            });
-        }
-    }
-
-    // 语义层：逐模型校验来源、模式、地址与环境变量（§18.1）。
-    for entry in &models {
-        let prefix = format!("models.{}", entry.id);
-        let source = match resolve_source(&entry.config) {
-            Ok(source) => Some(source),
-            Err(err) => {
-                errors.push(fill_model_id(err, &entry.id));
-                None
-            }
-        };
-
-        if source == Some(ModelSource::Local) && entry.config.path.is_none() {
-            errors.push(ConfigError {
-                code: "CONFIG_MISSING_PATH".to_owned(),
-                field: format!("{prefix}.path"),
-                value: None,
-                expected: "本地权重路径".to_owned(),
-                fix: "source 为 local 时必须写 path".to_owned(),
-            });
-        }
-
-        if source.is_some_and(|source| source.is_external()) {
-            let effective_url = entry
-                .config
-                .base_url
-                .clone()
-                .or_else(|| slm.http.as_ref().and_then(|h| h.base_url.clone()));
-            match effective_url {
-                None => errors.push(ConfigError {
-                    code: "CONFIG_MISSING_BASE_URL".to_owned(),
-                    field: format!("{prefix}.base_url"),
-                    value: None,
-                    expected: "外部协议接口地址（或在 slm.http.base_url 统一配置）".to_owned(),
-                    fix: "补 base_url，或在 slm.http.base_url 里给默认地址".to_owned(),
-                }),
-                Some(url) => {
-                    if !is_loopback(&url) && !entry.config.allow_remote {
-                        errors.push(ConfigError {
-                            code: "CONFIG_REMOTE_NOT_ALLOWED".to_owned(),
-                            field: format!("{prefix}.base_url"),
-                            value: Some(url),
-                            expected:
-                                "loopback 地址（127.0.0.1 / localhost / ::1），或显式 allow_remote: true"
-                                    .to_owned(),
-                            fix: "把地址改成本机模型服务；确需远程时显式写 allow_remote: true 并自行承担数据出境风险"
-                                .to_owned(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mode = match resolve_mode(&entry.config, &slm) {
-            Ok(mode) => Some(mode),
-            Err(err) => {
-                errors.push(fill_model_id(err, &entry.id));
-                None
-            }
-        };
-        if let (Some(source), Some(mode)) = (source, mode)
-            && mode == SlmMode::Embedded
-            && source.is_external()
-        {
-            errors.push(ConfigError {
-                code: "CONFIG_MODE_CONFLICT".to_owned(),
-                field: format!("{prefix}.mode"),
-                value: Some(source.as_str().to_owned()),
-                expected: "mode: http（外部协议只能走 http）".to_owned(),
-                fix: "embedded 只适用于 source: local；外部协议改用 mode: http".to_owned(),
-            });
-        }
-
-        if let Some(var_name) = &entry.config.api_key_env
-            && std::env::var(var_name.as_str()).is_err()
-        {
-            errors.push(ConfigError {
-                code: "CONFIG_MISSING_ENV".to_owned(),
-                field: format!("{prefix}.api_key_env"),
-                value: Some(var_name.clone()),
-                expected: "已在启动环境中设置的环境变量".to_owned(),
-                fix: "导出该环境变量后再启动，或删除 api_key_env 配置".to_owned(),
-            });
-        }
-    }
+    validate_semantics(&models, &slots, &slm, &mut errors);
 
     if !errors.is_empty() {
         return Err(ConfigErrors { items: errors });
@@ -906,6 +768,214 @@ pub fn parse_config(text: &str, origin: &str) -> Result<ResolvedConfig, ConfigEr
         isolation,
         bindings,
     })
+}
+
+// ---------- parse_config 的辅助函数（拆分以降低嵌套，行为与原实现等价） ----------
+
+/// 解析根 YAML：空文件等价于空配置（附录 D）；语法错与根类型错直接返回（§18.9）。
+fn parse_root_mapping(text: &str, origin: &str) -> Result<Mapping, ConfigErrors> {
+    let root = if text.trim().is_empty() {
+        YamlValue::Null
+    } else {
+        match noyalib::from_str::<YamlValue>(text) {
+            Ok(value) => value,
+            Err(err) => {
+                return Err(ConfigErrors {
+                    items: vec![syntax_error(origin, &err)],
+                });
+            }
+        }
+    };
+
+    match root {
+        YamlValue::Null => Ok(Mapping::new()),
+        YamlValue::Mapping(map) => Ok(map),
+        other => Err(ConfigErrors {
+            items: vec![type_error(
+                origin,
+                &other,
+                "映射（models / slots / slm / paths）",
+            )],
+        }),
+    }
+}
+
+/// 顶层：只允许 models / slots / slm / paths 等已知段（§18.9）。
+fn check_unknown_top_level_fields(root_map: &Mapping, errors: &mut Vec<ConfigError>) {
+    for (key, _) in root_map.iter() {
+        if !matches!(
+            key.as_str(),
+            "models"
+                | "slots"
+                | "slm"
+                | "paths"
+                | "limits"
+                | "spill"
+                | "snapshot"
+                | "logging"
+                | "isolation"
+        ) {
+            errors.push(ConfigError {
+                code: "CONFIG_UNKNOWN_FIELD".to_owned(),
+                field: key.clone(),
+                value: None,
+                expected: TOP_LEVEL_FIELDS.to_owned(),
+                fix: "该配置段本版本尚未实现，请移除该段或等待后续版本".to_owned(),
+            });
+        }
+    }
+}
+
+/// 语义层：slots 指向的模型必须已定义（§3.10），随后逐模型校验来源 / 模式 / 地址 / 环境变量（§18.1）。
+fn validate_semantics(
+    models: &[ModelEntry],
+    slots: &BTreeMap<String, String>,
+    slm: &SlmConfig,
+    errors: &mut Vec<ConfigError>,
+) {
+    let model_ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    for (slot_name, model_id) in slots {
+        if !model_ids.contains(&model_id.as_str()) {
+            errors.push(ConfigError {
+                code: "CONFIG_UNKNOWN_MODEL".to_owned(),
+                field: format!("slots.{slot_name}"),
+                value: Some(model_id.clone()),
+                expected: "已定义的模型 id".to_owned(),
+                fix: "在 models 里定义该模型，或把这里改成已存在的模型 id".to_owned(),
+            });
+        }
+    }
+
+    for entry in models {
+        validate_model(entry, slm, errors);
+    }
+}
+
+/// 单个模型的语义校验：按原顺序聚合 source → path → base_url → mode → 模式冲突 → api_key_env 错误。
+fn validate_model(entry: &ModelEntry, slm: &SlmConfig, errors: &mut Vec<ConfigError>) {
+    let prefix = format!("models.{}", entry.id);
+    let source = validate_model_source(entry, errors, &prefix);
+    validate_model_base_url(entry, slm, source, errors, &prefix);
+    let mode = validate_model_mode(entry, slm, errors);
+    validate_model_mode_conflict(source, mode, errors, &prefix);
+    validate_model_api_key_env(entry, errors, &prefix);
+}
+
+/// 解析并校验模型来源；source 为 local 时必须给出权重路径（§18.1）。
+fn validate_model_source(
+    entry: &ModelEntry,
+    errors: &mut Vec<ConfigError>,
+    prefix: &str,
+) -> Option<ModelSource> {
+    let source = match resolve_source(&entry.config) {
+        Ok(source) => Some(source),
+        Err(err) => {
+            errors.push(fill_model_id(err, &entry.id));
+            None
+        }
+    };
+    if source == Some(ModelSource::Local) && entry.config.path.is_none() {
+        errors.push(ConfigError {
+            code: "CONFIG_MISSING_PATH".to_owned(),
+            field: format!("{prefix}.path"),
+            value: None,
+            expected: "本地权重路径".to_owned(),
+            fix: "source 为 local 时必须写 path".to_owned(),
+        });
+    }
+    source
+}
+
+/// 外部协议模型必须有地址：优先模型自身 base_url，回退 slm.http.base_url；远程地址需显式放行（§18.1）。
+fn validate_model_base_url(
+    entry: &ModelEntry,
+    slm: &SlmConfig,
+    source: Option<ModelSource>,
+    errors: &mut Vec<ConfigError>,
+    prefix: &str,
+) {
+    if !source.is_some_and(|source| source.is_external()) {
+        return;
+    }
+    let effective_url = entry
+        .config
+        .base_url
+        .clone()
+        .or_else(|| slm.http.as_ref().and_then(|h| h.base_url.clone()));
+    let Some(url) = effective_url else {
+        errors.push(ConfigError {
+            code: "CONFIG_MISSING_BASE_URL".to_owned(),
+            field: format!("{prefix}.base_url"),
+            value: None,
+            expected: "外部协议接口地址（或在 slm.http.base_url 统一配置）".to_owned(),
+            fix: "补 base_url，或在 slm.http.base_url 里给默认地址".to_owned(),
+        });
+        return;
+    };
+    if !is_loopback(&url) && !entry.config.allow_remote {
+        errors.push(ConfigError {
+            code: "CONFIG_REMOTE_NOT_ALLOWED".to_owned(),
+            field: format!("{prefix}.base_url"),
+            value: Some(url),
+            expected: "loopback 地址（127.0.0.1 / localhost / ::1），或显式 allow_remote: true"
+                .to_owned(),
+            fix:
+                "把地址改成本机模型服务；确需远程时显式写 allow_remote: true 并自行承担数据出境风险"
+                    .to_owned(),
+        });
+    }
+}
+
+/// 解析并校验运行模式（§18.1）。
+fn validate_model_mode(
+    entry: &ModelEntry,
+    slm: &SlmConfig,
+    errors: &mut Vec<ConfigError>,
+) -> Option<SlmMode> {
+    match resolve_mode(&entry.config, slm) {
+        Ok(mode) => Some(mode),
+        Err(err) => {
+            errors.push(fill_model_id(err, &entry.id));
+            None
+        }
+    }
+}
+
+/// embedded 模式只适用于 source: local（§18.1）。
+fn validate_model_mode_conflict(
+    source: Option<ModelSource>,
+    mode: Option<SlmMode>,
+    errors: &mut Vec<ConfigError>,
+    prefix: &str,
+) {
+    if let (Some(source), Some(mode)) = (source, mode)
+        && mode == SlmMode::Embedded
+        && source.is_external()
+    {
+        errors.push(ConfigError {
+            code: "CONFIG_MODE_CONFLICT".to_owned(),
+            field: format!("{prefix}.mode"),
+            value: Some(source.as_str().to_owned()),
+            expected: "mode: http（外部协议只能走 http）".to_owned(),
+            fix: "embedded 只适用于 source: local；外部协议改用 mode: http".to_owned(),
+        });
+    }
+}
+
+/// api_key_env 指向的环境变量必须在启动环境中存在（§18.1）。
+fn validate_model_api_key_env(entry: &ModelEntry, errors: &mut Vec<ConfigError>, prefix: &str) {
+    let Some(var_name) = &entry.config.api_key_env else {
+        return;
+    };
+    if std::env::var(var_name.as_str()).is_err() {
+        errors.push(ConfigError {
+            code: "CONFIG_MISSING_ENV".to_owned(),
+            field: format!("{prefix}.api_key_env"),
+            value: Some(var_name.clone()),
+            expected: "已在启动环境中设置的环境变量".to_owned(),
+            fix: "导出该环境变量后再启动，或删除 api_key_env 配置".to_owned(),
+        });
+    }
 }
 
 /// 读取配置文件并解析；文件不存在返回 Ok(None)（无配置文件也能启动，附录 D）。
