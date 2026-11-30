@@ -11,3 +11,10 @@
 .DS_Store
 .idea/
 .vscode/
+/.openidea/
+
+# 本地临时探查产物（统一放这里；正经基准报告仍在 reports/ 根下）
+/reports/.scratch/
+
+# Python 缓存
+__pycache__/
