@@ -557,7 +557,7 @@ _meta 即可。pi 侧对应 model.inputLimits.images。
 
 | 形态 | 状态 | 用途 |
 |---|---|---|
-| 常驻 daemon（HTTP / Unix socket，提供 `govern` + `pre`） | 目标形态 | 主路径，多 agent 共享一个实例 |
+| 常驻 daemon（HTTP / Unix socket，提供 `govern` + `pre`） | 目标形态 | 主路径，多 agent 共享一个实例；调用方持有连接并复用（§18.7） |
 | 宿主薄适配器（独立仓，一期 pi / dsh） | 目标形态 | 挂宿主接缝 → 转 `govern`/`pre` → 写回；零执行逻辑 |
 | MCP Server（stdio，六个工具） | **下线**（可保留 `serve` 仅作调试通道，见 §8） | 不再作为对外集成主路径 |
 | 插件 SDK（在宿主进程内跑工具） | **不做** | 见下 |
@@ -736,6 +736,11 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 #### `govern` 接口
 
 - 传输：本地回环 HTTP 或 Unix socket；**不是 MCP 工具**，避免新增工具声明和工具选择歧义；
+- **连接复用**：调用方在启动时建立到 daemon 的连接并在后续 `govern` / `pre` 调用中复用，
+  不每次调用重建；连接只承载请求/响应，不改变 `govern` / `pre` 的 JSON 契约与一一对应语义。
+  daemon 不因连接复用持有会话状态，缓存与统计仍可随时丢弃（§22.5）；连接失效由调用方重建，
+  失败/超时按 `govern.fail_open` 策略降级。此处复用的是传输连接，不是 ACP 式有状态协议
+  （§18.2、ADR 0011）。
 - 请求：
 
 ```json
@@ -750,7 +755,7 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
   "query": "找出与 tls handshake 超时相关的错误行",
   "policy": {
     "isolation": "summary",
-    "slmPrefer": "auto",
+    "slmPrefer": "delegate",
     "delegate": { "endpoint": "unix:/abs/path/delegate.sock", "token": "opaque" }
   }
 }
@@ -760,15 +765,15 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
   daemon 不解释、不取字节；`bytes/width/height/sha256` 供预算与去重。`dataBase64` 字段仅作
   **无附件服务宿主的有界降级**（≤256 KiB，显式配置开启），dsh / pi 不用——base64 会体积膨胀约
   1/3、重复编码、绕开宿主图片预算与版本缓存（§10.1、§4.0a ⑥）。
-- `policy.slmPrefer` 取 `auto|local|delegate`（缺省 `auto`=本地优先，`delegate`=宿主优先），
+- `policy.slmPrefer` 取 `auto|local|delegate`（缺省 `delegate`=宿主会话模型优先，显式 `auto` / `local`=本地 SLM 优先），
   决定本地 SLM 与反向委派谁先试；两档都不可用或失败才降 L0（§3.8），结果来源见 `meta.slmStatus`；
-- `policy.rerankChunk`（可选，默认关）：`{enabled, maxTotalMs?}`——列表候选超预算（>1000 或
-  估算 >2s）时是否仍分批重排。`enabled=true` 才启用；`maxTotalMs` 给总时延上限，估算超出仍
-  兜底。本地 rerank 槽位按上游单请求上限（1000 docs）分片并合并排序；默认关因分批带来十几秒
-  级等待，只有明确需要「超长候选也要语义排序」时才开（§4.0a）。
+- `policy.rerankChunk`（可选，默认关）：`{enabled, maxTotalMs?}`——列表候选 >1000 时是否仍
+  分批重排。`enabled=true` 才启用；`maxTotalMs` 由调用方传入，不作为 daemon 内部路由门控，
+  等待上限由调用方超时给定（ADR 0011）。本地 rerank 槽位按上游单请求上限（1000 docs）分片
+  并合并排序；默认关，只有明确需要「超长候选也要语义排序」时才开（§4.0a）。
 - `policy.sampleEmbedding`（可选，默认关）：长文采样时是否先用 embedding 近重复聚类选代表行
   （§4.0a）。默认关，仅在冗余严重的长日志上有收益。
-- `query`（可选，自然语言）：**只影响列表重排**——`shape=listing` 且候选在预算内时作为
+- `query`（可选，自然语言）：**只影响列表重排**——`shape=listing` 且候选未超上限时作为
   rerank 的排序依据。**来源**：由宿主在 dispatch 工具调用时提供，取与该次调用同源的用户自然语言
   请求（或模型给出的该次工具调用理由）；薄适配器只做透传，**不得**从 pattern / 路径 / 正则等工具
   参数构造（那不等于用户意图）。宿主拿不到自然语言时如实缺省，排序退回固定通用意图串
@@ -792,7 +797,7 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 - 视觉分支响应：`structuredContent` 带 `{shape:"vision", needPixels, images:[{attachmentId,...}]}`；
   `needPixels=true` 时原图块原样保留，`false` 时以委派得到的文本替换图块。
 
-- 响应：`{content, structuredContent:{..., notices}, meta:{intent, slmStatus, confidence, redacted, truncated, spillPointer, noticeOverflow}, isError}`；列表响应仅在 rerank 实际执行时另带 `structuredContent.queryApplied`（`applied | rejected_non_natural | not_provided` 三态，见上）与 `chunked`（是否分批重排）；兜底路径（超预算或槽位不可用）不重排、不带该字段，以 `SLOT_UNAVAILABLE` 表示未排序；`notices` 与 MCP 工具返回同源（§4.4b）；`meta` 的 redacted/truncated 是派生视图，不单独承载告知；
+- 响应：`{content, structuredContent:{..., notices}, meta:{intent, slmStatus, confidence, redacted, truncated, spillPointer, noticeOverflow}, isError}`；列表响应仅在 rerank 实际执行时另带 `structuredContent.queryApplied`（`applied | rejected_non_natural | not_provided` 三态，见上）与 `chunked`（是否分批重排）；兜底路径（候选超上限或槽位不可用）不重排、不带该字段，以 `SLOT_UNAVAILABLE` 表示未排序；`notices` 与 MCP 工具返回同源（§4.4b）；`meta` 的 redacted/truncated 是派生视图，不单独承载告知；
 - 处理链与 `read` 相同：类型/大小检查 → 截断/落盘 → 脱敏（含路径用户名）→ 本地 SLM → 协商；web 内容按不可信来源处理（§15.1）；
 - 失败返回结构化 error + next；`govern.fail_open` 默认 `false`，不静默放行敏感内容。
   （实现状态：daemon `/govern` 的 `govern_with_slots` 不产生「治理失败」的 Err，槽位不可用走 L0 降级；`fail_open` 的实际落点在宿主适配器调用 daemon 失败/超时的降级，属适配器独立仓，本仓无消费点。阶段 4 已确认该层位，`govern.fail_open` 保持拒绝写入配置以免配置幻觉（§18.9）；层位定义与默认值见 [ADR 0010](../decisions/0010-安全类配置段接线立项-isolation与路径呈现与治理失败策略.md)。适配器独立仓已按决策 3 落地：插件 `failOpen` 默认 `false`（fail-closed，返回结构化错误且不带原文）、仅显式配 `true` 才原样放行并记 `DEGRADED` 结构化告警；放行档告警双通道输出（stderr + `degradedLogPath` 指定的 JSONL 文件，默认 `~/.toolgate/degraded.jsonl`）。）

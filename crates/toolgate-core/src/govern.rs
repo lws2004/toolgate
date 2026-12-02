@@ -94,8 +94,8 @@ pub struct Policy {
     /// 取值 auto（缺省，本地优先）/ local（本地优先）/ delegate（宿主优先）；两档都不用时仍降级 L0。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slm_prefer: Option<String>,
-    /// 列表分段 rerank（§4.0a）：默认关。开启后候选超预算也分批 rerank（本地槽位按上游
-    /// 单请求上限分片），`maxTotalMs` 给总时延上限（毫秒，缺省不限）。
+    /// 列表分段 rerank（§4.0a）：默认关。开启后候选超上限也分批 rerank（本地槽位按上游
+    /// 单请求上限分片）；`maxTotalMs` 由调用方传入，不作为 daemon 内部路由门控（ADR 0011）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_chunk: Option<RerankChunk>,
     /// 长文采样时按 embedding 近重复选代表行（§4.0a）：默认关，仅作可选增强。
@@ -112,7 +112,7 @@ pub struct DelegateRef {
     pub token: Option<String>,
 }
 
-/// 列表分段 rerank 的开关与总时延上限（§4.0a）。
+/// 列表分段 rerank 的开关与调用方传入的时延标注（§4.0a、ADR 0011）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RerankChunk {
@@ -162,6 +162,7 @@ pub trait LocalSlots: Send + Sync {
 }
 
 /// 槽位偏好（§3.8）：只决定「本地 SLM 与反向委派」谁先试，两档都不用仍降级 L0。
+/// 缺省 delegate（宿主会话模型优先）；显式 auto/local 才本地优先。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlmPrefer {
     Auto,
@@ -172,9 +173,9 @@ enum SlmPrefer {
 impl SlmPrefer {
     fn from_opt(s: Option<&str>) -> Self {
         match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+            Some("auto") => SlmPrefer::Auto,
             Some("local") => SlmPrefer::Local,
-            Some("delegate") => SlmPrefer::Delegate,
-            _ => SlmPrefer::Auto,
+            _ => SlmPrefer::Delegate,
         }
     }
     /// delegate 偏好时宿主优先，其余（auto/local）本地优先。
@@ -654,7 +655,7 @@ fn intent_for_shape(shape: OutputShape) -> &'static str {
 /// 完整治理入口（§3.8 降级链）：本地 SLM → 反向委派 → L0。
 ///
 /// slots 为本地六槽位回调（daemon 注入），delegate 为反向委派。二者谁先由
-/// policy.slmPrefer 决定（auto/local 本地优先，delegate 宿主优先）；两档都不可用或
+/// policy.slmPrefer 决定（缺省 delegate 宿主优先，auto/local 本地优先）；两档都不可用或
 /// 失败时降级 L0 机械治理。任一档成功即用其结果并写 meta.slmStatus。
 pub fn govern_with_slots(
     req: &GovernRequest,
@@ -1310,8 +1311,6 @@ fn process_error(
 
 /// rerank 候选上限（§4.0a）：超过即不调模型。
 const RERANK_CANDIDATE_LIMIT: usize = 1_000;
-/// rerank 时间预算：估算超过即走确定性兜底。
-const RERANK_BUDGET_MS: u64 = 2_000;
 /// 列表正文 32 KiB 上限（§4.0a）双用：① 无 query 且候选未超 max_lines、总量不超此值即无排序诉求，
 /// 原样返回；② 行数合规但字节仍超标时按字节头截断（L0 与 rerank 成功都施加）。合为一个常量避免两处边界漂移。
 const LISTING_BODY_MAX_BYTES: usize = 32 * 1024;
@@ -1333,13 +1332,6 @@ fn natural_query(raw: Option<&str>) -> Option<&str> {
         return None;
     }
     Some(q)
-}
-
-/// 本地 rerank 延迟估算：实测 N=10 94ms、N=125 1.8s、N=300 5.2s（短行）；
-/// 耗时也随正文字节增长（39KiB/120 行实测 4952ms），故按 100ms 固定 + 15ms/条 +
-/// 0.005ms/字节 作上界（估算值，只用于预算门控）。
-fn rerank_estimated_ms(lines: usize, bytes: usize) -> u64 {
-    100 + 15 * lines as u64 + bytes as u64 * 5 / 1000
 }
 
 /// 列表确定性兜底：头尾各 max_lines/2 行，中间标注略去行数（§4.0a）。
@@ -1367,8 +1359,8 @@ fn process_listing(
     let total = lines.len();
     let opts = TruncationOptions::default();
 
-    // §4.0a 治理时间预算：候选 >1000 或估算 >2s 时不调模型——语义排序的收益
-    // 抵不过十几秒等待；确定性头尾截断毫秒级完成，槽位不可用时也是同样的结果。
+    // §4.0a：候选 >1000 时不调模型；确定性头尾截断用于无界输入兜底。
+    // 是否等待由调用方超时决定（ADR 0011），内部不按耗时估算路由。
     // §18.7：排序依据取请求携带的自然语言 query；三态如实记录（未提供 / 已采用 / 已因非自然语言丢弃）。
     let user_query = natural_query(req.query.as_deref());
     let query_state = match (req.query.as_deref(), user_query) {
@@ -1404,19 +1396,16 @@ fn process_listing(
         );
     }
 
-    // §4.0a：默认只在预算内（≤1000 候选且估算 ≤2s）调 rerank；显式开启 policy.rerankChunk
-    // 时才允许超预算分批重排（本地槽位按上游单请求上限分片），受 maxTotalMs 总时延上限约束。
-    let est_ms = rerank_estimated_ms(total, joined.len());
-    let within_budget = total <= RERANK_CANDIDATE_LIMIT && est_ms <= RERANK_BUDGET_MS;
+    // §4.0a：默认只对候选未超上限的列表调 rerank；显式开启 policy.rerankChunk 时才对
+    // 超上限候选分批重排（本地槽位按上游单请求上限分片）。maxTotalMs 由调用方传入，
+    // 不作为内部路由门控；等待上限由调用方超时给定（ADR 0011）。
     let chunk_cfg = req
         .policy
         .as_ref()
         .and_then(|p| p.rerank_chunk.clone())
         .unwrap_or_default();
-    let chunked = chunk_cfg.enabled
-        && !within_budget
-        && chunk_cfg.max_total_ms.is_none_or(|m| est_ms <= m);
-    if within_budget || chunked {
+    let chunked = chunk_cfg.enabled && total > RERANK_CANDIDATE_LIMIT;
+    if total <= RERANK_CANDIDATE_LIMIT || chunked {
         // §3.8：本地 rerank 与反向委派 rerank 谁先由 policy.slmPrefer 决定。
         let prefer = prefer_of(req);
         let query = user_query.unwrap_or(DEFAULT_RERANK_QUERY);
@@ -2579,8 +2568,32 @@ exit code 3";
     }
 
     #[test]
-    fn auto_prefers_local_summary_over_delegate() {
+    fn default_prefers_delegate_over_local() {
         let req = long_req("summary", None, true);
+        let d = MockDelegate {
+            task: "summarize",
+            resp: Ok(json!({ "ok": true, "text": "SUMMARY", "model": "host" })),
+        };
+        let slots = MockSlots {
+            summary: Some("LOCAL-SUM"),
+            shape: None,
+            rerank: None,
+        };
+        let resp = govern_with_slots(&req, &store("default-pref"), Some(&slots), Some(&d));
+        assert!(
+            resp.content[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("SUMMARY")
+        );
+        assert_eq!(resp.structured_content["delegated"], json!(true));
+        assert_eq!(resp.meta["slmStatus"]["summarize"], json!("delegated"));
+    }
+
+    #[test]
+    fn auto_pref_prefers_local_summary_over_delegate() {
+        let req = long_req("summary", Some("auto"), true);
         let d = MockDelegate {
             task: "summarize",
             resp: Ok(json!({ "ok": true, "text": "SUMMARY", "model": "host" })),
@@ -2628,7 +2641,7 @@ exit code 3";
 
     #[test]
     fn local_unavailable_falls_back_to_delegate() {
-        let req = long_req("summary", None, true);
+        let req = long_req("summary", Some("auto"), true);
         let d = MockDelegate {
             task: "summarize",
             resp: Ok(json!({ "ok": true, "text": "SUMMARY", "model": "host" })),
@@ -2731,9 +2744,9 @@ exit code 3";
     }
 
     #[test]
-    fn listing_over_32kib_without_query_budget_fallback() {
-        // 39KiB/120 行的无 query 大列表：不被 32KiB skip 拦下（>32KiB），但因字节项估算越 2s
-        // 预算而走确定性兜底（P1）——不调 rerank，且区别于 skip 的是发了 SLOT_UNAVAILABLE。
+    fn listing_over_32kib_without_query_still_reranks() {
+        // 32KiB 跳过只覆盖「≤max_lines 且无 query」的小列表；更大正文仍按输入规模
+        // 决定是否调 rerank，耗时估算不再参与路由（ADR 0011）。
         let wide = (0..120)
             .map(|i| format!("- item {i} src/lib.rs:{i}:1: {}", "y".repeat(300)))
             .collect::<Vec<_>>()
@@ -2745,16 +2758,14 @@ exit code 3";
             ranked: Some("RANKED"),
         };
         let resp = govern_with_slots(&req, &store("list-wide-noquery"), Some(&slots), None);
-        assert!(slots.seen.lock().unwrap().is_empty(), "超预算不应调 rerank");
-        assert_eq!(resp.structured_content["shape"], json!("listing"));
-        let text = resp.content[0].text.as_deref().unwrap_or("");
-        assert!(!text.contains("RANKED"), "兜底不重排：{text}");
-        assert!(text.contains("字节上限截断"), "39KiB 正文应被 32KiB 头截断：{text}");
         assert!(
-            resp.meta["slmStatus"]["rerank"] == json!("unavailable") || resp.meta["slmStatus"]["rerank"] == json!("degraded"),
-            "兜底路径 rerank 应不可用/降级：{}",
-            resp.meta["slmStatus"]
+            !slots.seen.lock().unwrap().is_empty(),
+            "超 32KiB 不再按预算跳过，应调 rerank"
         );
+        assert_eq!(resp.structured_content["shape"], json!("listing"));
+        assert_eq!(resp.structured_content["queryApplied"], json!("not_provided"));
+        let text = resp.content[0].text.as_deref().unwrap_or("");
+        assert!(text.contains("RANKED"), "应返回重排结果：{text}");
     }
 
     #[test]
@@ -3042,8 +3053,8 @@ exit code 3";
     }
 
     #[test]
-    fn listing_chunk_rerank_respects_max_total_ms() {
-        // §4.0a：即便开启 rerankChunk，估算超 maxTotalMs 时仍不启用、走确定性兜底。
+    fn listing_chunk_max_total_ms_is_not_internal_gate() {
+        // ADR 0011：maxTotalMs 是调用方传入字段，不再作为 daemon 内部门控。
         let mut req = listing_req(1500);
         req.policy = Some(Policy {
             sample_embedding: None,
@@ -3061,12 +3072,11 @@ exit code 3";
             rerank: Some("RANKED"),
         };
         let resp = govern_with_slots(&req, &store("list-chunk-cap"), Some(&slots), None);
+        assert_eq!(resp.structured_content["chunked"], json!(true));
         assert!(
-            resp.structured_content.get("chunked").is_none(),
-            "超 maxTotalMs 不应标 chunked：{}",
-            resp.structured_content
+            resp.content[0].text.as_deref().unwrap_or("").contains("RANKED"),
+            "开启分段即重排，maxTotalMs 不作内部门控"
         );
-        assert!(!resp.content[0].text.as_deref().unwrap_or("").contains("RANKED"), "超上限不应重排");
     }
 
     #[test]
@@ -3102,13 +3112,7 @@ exit code 3";
     }
 
     #[test]
-    fn rerank_budget_estimate_and_deterministic_listing() {
-        assert!(rerank_estimated_ms(100, 0) <= RERANK_BUDGET_MS);
-        assert!(rerank_estimated_ms(127, 0) > RERANK_BUDGET_MS);
-        // 字节维度（P1）：120 行 × 39KiB 实测约 5s，估算须越 2s 预算；
-        // 同样 120 行但短文本仍在预算内（不误伤正常小行数列表）。
-        assert!(rerank_estimated_ms(120, 39 * 1024) > RERANK_BUDGET_MS);
-        assert!(rerank_estimated_ms(120, 0) <= RERANK_BUDGET_MS);
+    fn deterministic_listing_samples_head_and_tail() {
         let lines = ["a", "b", "c", "d"];
         assert_eq!(
             deterministic_listing(&lines, 2),
