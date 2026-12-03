@@ -188,6 +188,27 @@ impl LocalSlots for LocalSlotBackend {
     }
 }
 
+impl LocalSlotBackend {
+    /// 六槽位能力诊断（§18.7）：原因与下一步直接取 SlotBlocker，不另算判定。
+    pub fn slot_details(&self) -> Vec<Value> {
+        SlotKind::ALL
+            .iter()
+            .map(|slot| {
+                let name = slot.as_str();
+                match self.client.slot_blocker(*slot) {
+                    None => json!({ "slot": name, "status": "ready" }),
+                    Some(blocker) => json!({
+                        "slot": name,
+                        "status": if blocker == SlotBlocker::Disabled { "degraded" } else { "unavailable" },
+                        "reason": blocker.as_str(),
+                        "nextSteps": blocker.next_steps(),
+                    }),
+                }
+            })
+            .collect()
+    }
+}
+
 /// 把各批的局部 index 加回全局偏移，按分数降序（同分按原 index 升序）取前 limit 个。
 fn merge_ranked(batches: &[(usize, Vec<RerankResult>)], limit: usize) -> Vec<usize> {
     let mut all: Vec<(usize, f64)> = Vec::new();

@@ -5,7 +5,7 @@
 //! 以及 GET /health。薄适配器（独立仓，一期 pi/dsh）把宿主内置工具的
 //! 输入输出搬运到这里，再搬回宿主上下文。核心仓零框架依赖由本 crate 承接。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,9 +20,11 @@ mod delegate;
 mod local_slots;
 
 use delegate::HttpDelegate;
+use toolgate_core::capability::SlotBlocker;
 use toolgate_core::config::{IsolationConfig, default_config_path, load_config};
 use toolgate_core::precheck::{PreRequest, pre};
 use toolgate_core::slm::SlotClient;
+use toolgate_core::slots::SlotKind;
 use toolgate_core::spill::SpillStore;
 
 /// 服务端共享状态：快照/落盘存储、工作目录与只读聚合计数。
@@ -33,7 +35,29 @@ struct ServerCtx {
     isolation: IsolationConfig,
     /// 本地 SLM 槽位后端（§3.8 降级链第一档）；None 时降级反向委派 / L0。
     local: Option<Arc<dyn LocalSlots>>,
+    /// 具体后端（§18.7）：GET /capabilities 从同一份 SlotClient 读六槽位原因，不另算判定。
+    local_backend: Option<Arc<local_slots::LocalSlotBackend>>,
     stats: Stats,
+}
+
+/// token 折算口径（§18.7）：4 B/token 估算，不是真实 tokenizer 计数。
+const BYTES_PER_TOKEN: u64 = 4;
+/// P95 延迟的有界样本上限（§18.7）：最近 1024 次，内存态可丢弃。
+const LATENCY_SAMPLE_LIMIT: usize = 1024;
+
+fn est_tokens(bytes: usize) -> u64 {
+    (bytes as u64) / BYTES_PER_TOKEN
+}
+
+/// 最近样本的第 95 百分位；空样本返回 0。索引取 ceil(n*0.95)-1。
+fn p95_latency(samples: &VecDeque<u64>) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<u64> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let idx = (sorted.len() * 95).div_ceil(100) - 1;
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 /// 只读聚合计数（§18.7）：进程内存态、可随时丢弃，不参与治理决策、无会话状态。
@@ -48,6 +72,7 @@ struct StatsInner {
     bytes_in: u64,
     bytes_out: u64,
     latency_ms: u64,
+    latency_samples: VecDeque<u64>,
     by_shape: BTreeMap<String, ShapeCounts>,
     slots: BTreeMap<String, SlotCounts>,
     degradations: BTreeMap<String, u64>,
@@ -58,6 +83,8 @@ struct ShapeCounts {
     requests: u64,
     bytes_in: u64,
     bytes_out: u64,
+    est_tokens_in: u64,
+    est_tokens_out: u64,
     latency_ms: u64,
 }
 
@@ -90,11 +117,17 @@ impl Stats {
             inner.bytes_in += bytes_in as u64;
             inner.bytes_out += bytes_out as u64;
             inner.latency_ms += latency_ms;
+            inner.latency_samples.push_back(latency_ms);
+            while inner.latency_samples.len() > LATENCY_SAMPLE_LIMIT {
+                inner.latency_samples.pop_front();
+            }
 
             let counts = inner.by_shape.entry(shape.clone()).or_default();
             counts.requests += 1;
             counts.bytes_in += bytes_in as u64;
             counts.bytes_out += bytes_out as u64;
+            counts.est_tokens_in += est_tokens(bytes_in);
+            counts.est_tokens_out += est_tokens(bytes_out);
             counts.latency_ms += latency_ms;
 
             if let Some(status) = resp.meta.get("slmStatus").and_then(|v| v.as_object()) {
@@ -139,6 +172,8 @@ impl Stats {
                 "shape": shape,
                 "bytesIn": bytes_in,
                 "bytesOut": bytes_out,
+                "estTokensIn": est_tokens(bytes_in),
+                "estTokensOut": est_tokens(bytes_out),
                 "latencyMs": latency_ms,
                 "slots": resp.meta.get("slmStatus").cloned().unwrap_or(serde_json::Value::Null),
                 "degraded": degraded,
@@ -156,6 +191,9 @@ impl Stats {
                     "requests": c.requests,
                     "bytesIn": c.bytes_in,
                     "bytesOut": c.bytes_out,
+                    "estTokensIn": c.est_tokens_in,
+                    "estTokensOut": c.est_tokens_out,
+                    "estSavedTokens": c.est_tokens_in as i64 - c.est_tokens_out as i64,
                     "latencyMs": c.latency_ms,
                 }),
             );
@@ -172,14 +210,20 @@ impl Stats {
             );
         }
         let avg = inner.latency_ms.checked_div(inner.requests).unwrap_or(0);
+        let est_tokens_in = inner.bytes_in / BYTES_PER_TOKEN;
+        let est_tokens_out = inner.bytes_out / BYTES_PER_TOKEN;
         serde_json::json!({
             "ok": true,
             "totals": {
                 "requests": inner.requests,
                 "bytesIn": inner.bytes_in,
                 "bytesOut": inner.bytes_out,
+                "estTokensIn": est_tokens_in,
+                "estTokensOut": est_tokens_out,
+                "estSavedTokens": est_tokens_in as i64 - est_tokens_out as i64,
                 "latencyMs": inner.latency_ms,
                 "avgLatencyMs": avg,
+                "p95LatencyMs": p95_latency(&inner.latency_samples),
             },
             "byShape": by_shape,
             "slots": slots,
@@ -190,7 +234,7 @@ impl Stats {
 
 /// 构建本地 SLM 槽位后端（§3.8）。配置缺失或构建未编入 HTTP 客户端时返回 None，
 /// 让 govern 自动降级到反向委派 / L0。
-fn build_local_slots() -> Option<Arc<dyn LocalSlots>> {
+fn build_local_slots() -> Option<Arc<local_slots::LocalSlotBackend>> {
     let path = default_config_path();
     match load_config(&path) {
         Ok(Some(cfg)) => {
@@ -198,7 +242,7 @@ fn build_local_slots() -> Option<Arc<dyn LocalSlots>> {
             local_slots::LocalSlotBackend::new(client).map(|backend| {
                 // 冷启可能 20s 级：后台预热 summarize（仅暖连通/权重，不送大样本——见 ADR 0009 P2），不阻塞 daemon 开始监听。
                 backend.prewarm();
-                Arc::new(backend) as Arc<dyn LocalSlots>
+                Arc::new(backend)
             })
         }
         _ => None,
@@ -227,13 +271,15 @@ pub async fn serve(socket_path: impl AsRef<Path>) -> anyhow::Result<()> {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let spill = SpillStore::with_default_dir()?;
-    let local = build_local_slots();
+    let local_backend = build_local_slots();
+    let local = local_backend.clone().map(|b| b as Arc<dyn LocalSlots>);
     let isolation = load_isolation();
     let ctx = Arc::new(ServerCtx {
         spill,
         cwd,
         isolation,
         local,
+        local_backend,
         stats: Stats::default(),
     });
 
@@ -273,10 +319,13 @@ fn route(method: &str, path: &str, body: &[u8], ctx: &ServerCtx) -> (u16, serde_
     if method == "GET" && path == "/stats" {
         return (200, ctx.stats.snapshot());
     }
+    if method == "GET" && path == "/capabilities" {
+        return (200, capabilities_snapshot(ctx));
+    }
     if method != "POST" {
         return (
             405,
-            serde_json::json!({ "error": { "code": "METHOD_NOT_ALLOWED", "message": "仅支持 POST /govern、POST /pre 与 GET /stats" } }),
+            serde_json::json!({ "error": { "code": "METHOD_NOT_ALLOWED", "message": "仅支持 POST /govern、POST /pre 与 GET /stats、GET /capabilities" } }),
         );
     }
     match path {
@@ -317,6 +366,46 @@ fn route(method: &str, path: &str, body: &[u8], ctx: &ServerCtx) -> (u16, serde_
             serde_json::json!({ "error": { "code": "NOT_FOUND", "message": format!("未知路径：{path}") } }),
         ),
     }
+}
+
+/// §18.7：把槽位明细分成 available / missing，六槽位必齐。
+/// 纯函数便于单测；daemon 侧只读一次 SlotClient，不在插件侧重算。
+fn partition_capabilities(details: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut available = Vec::new();
+    let mut missing = Vec::new();
+    for detail in details {
+        if detail.get("status").and_then(|v| v.as_str()) == Some("ready") {
+            available.push(detail.get("slot").cloned().unwrap_or(serde_json::Value::Null));
+        } else {
+            missing.push(detail);
+        }
+    }
+    serde_json::json!({
+        "ok": true,
+        "configReload": "restart-required",
+        "available": available,
+        "missing": missing,
+    })
+}
+
+/// §18.7：只读能力诊断。无本地槽位客户端时六槽位全 missing，
+/// 原因与下一步仍取 SlotBlocker，不以「没配置」冒充就绪。
+fn capabilities_snapshot(ctx: &ServerCtx) -> serde_json::Value {
+    let details = match ctx.local_backend.as_deref() {
+        Some(backend) => backend.slot_details(),
+        None => SlotKind::ALL
+            .iter()
+            .map(|slot| {
+                serde_json::json!({
+                    "slot": slot.as_str(),
+                    "status": "unavailable",
+                    "reason": SlotBlocker::Unbound.as_str(),
+                    "nextSteps": SlotBlocker::Unbound.next_steps(),
+                })
+            })
+            .collect(),
+    };
+    partition_capabilities(details)
 }
 
 fn bad_req(msg: &str) -> serde_json::Value {
@@ -395,4 +484,71 @@ async fn write_response(
     stream.write_all(&body).await?;
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn est_tokens_uses_four_bytes_per_token() {
+        assert_eq!(est_tokens(0), 0);
+        assert_eq!(est_tokens(3), 0);
+        assert_eq!(est_tokens(4), 1);
+        assert_eq!(est_tokens(9), 2);
+    }
+
+    #[test]
+    fn p95_of_empty_samples_is_zero() {
+        assert_eq!(p95_latency(&VecDeque::new()), 0);
+    }
+
+    #[test]
+    fn p95_picks_nearest_rank_at_95_percent() {
+        let samples: VecDeque<u64> = (1..=100).collect();
+        assert_eq!(p95_latency(&samples), 95);
+    }
+
+    #[test]
+    fn capabilities_partition_keeps_reason_and_next_steps() {
+        let v = partition_capabilities(vec![
+            serde_json::json!({ "slot": "decide", "status": "ready" }),
+            serde_json::json!({
+                "slot": "rerank",
+                "status": "unavailable",
+                "reason": "unbound",
+                "nextSteps": ["绑定模型"],
+            }),
+        ]);
+        assert_eq!(v["configReload"], "restart-required");
+        assert_eq!(v["available"], serde_json::json!(["decide"]));
+        assert_eq!(v["missing"][0]["slot"], "rerank");
+        assert_eq!(v["missing"][0]["reason"], "unbound");
+        assert_eq!(v["missing"][0]["nextSteps"][0], "绑定模型");
+    }
+
+    #[test]
+    fn capabilities_degraded_counts_as_missing() {
+        let v = partition_capabilities(vec![serde_json::json!({
+            "slot": "summarize",
+            "status": "degraded",
+            "reason": "disabled",
+            "nextSteps": ["检查模型后端"],
+        })]);
+        assert!(v["available"].as_array().unwrap().is_empty());
+        assert_eq!(v["missing"][0]["status"], "degraded");
+    }
+
+    #[test]
+    fn p95_uses_only_the_bounded_recent_window() {
+        // 1024 个小值 + 2 个极端值 → 旧值被挤出，极端值只占 2/1024，P95 仍落在小值区。
+        let mut samples: VecDeque<u64> = (0..LATENCY_SAMPLE_LIMIT).map(|_| 5).collect();
+        samples.push_back(10);
+        samples.push_back(900_000);
+        while samples.len() > LATENCY_SAMPLE_LIMIT {
+            samples.pop_front();
+        }
+        assert_eq!(samples.len(), LATENCY_SAMPLE_LIMIT);
+        assert_eq!(p95_latency(&samples), 5);
+    }
 }

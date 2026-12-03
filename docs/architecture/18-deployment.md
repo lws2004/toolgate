@@ -804,16 +804,55 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 
 #### 可观测性（`GET /stats`）
 
-daemon 暴露只读聚合计数，用于回答「真实会话里命中多少、降级多少、平均省多少字节」（§15.2）：
+daemon 暴露只读聚合计数，用于回答「真实会话里命中多少、降级多少、平均省多少字节与估算
+token、P95 延迟多少」（§15.2、§15.6）：
 
-- `totals`：请求数、输入 / 输出字节、累计与平均耗时；
-- `byShape`：按 `structuredContent.shape` 分桶的请求数、字节与耗时；
+- `totals`：请求数、输入 / 输出字节与估算 token、累计 / 平均 / P95 耗时；
+- `byShape`：按 `structuredContent.shape` 分桶的请求数、字节与估算 token、累计耗时；
 - `slots`：每个槽位 `local` / `delegated` / `unavailable` 次数；
 - `degradations`：按 notice code（如 `SLOT_UNAVAILABLE`）与槽位聚合的降级次数。
 
+**口径（诚实边界）**：`estTokensIn` / `estTokensOut` 按 §6.4 的 4 B/token 折算，是**估算**，
+不是真实 tokenizer 计数；`estSavedTokens = estTokensIn − estTokensOut` 只反映返回形状变化，
+**不含增强模型成本**（委派 token 由宿主记账，toolgate 拿不到，§6.2 的净省公式无法在此闭合），
+禁止把它当「净省」或换算成美元。`p95LatencyMs` 取最近 1024 次 `latencyMs` 的 P95，样本有界、
+内存态；不足 1024 次时按实际样本算。
+
 每次 `/govern` 完成追加一行结构化日志（`shape` / `bytesIn` / `bytesOut` / `latencyMs` /
-`slots` / `degraded`）。计数只存内存、可随时丢弃，不是会话状态（§22.5）；它不参与治理
-决策，也不回写模型上下文。
+`estTokensIn` / `estTokensOut` / `slots` / `degraded`）。计数只存内存、可随时丢弃，不是会话
+状态（§22.5）；它不参与治理决策，也不回写模型上下文。
+
+#### 能力诊断（`GET /capabilities`）
+
+daemon 暴露**只读诊断接口**，供薄适配器在宿主设置页显示「当前已生效的 core 六槽位能力」。
+它与 `/health` / `/stats` 同属运维只读面，**不属于** §4.0a / §18.6 的两个接缝，不承接工具
+输入、不参与治理决策、不回写模型上下文、不计入 `/stats` 的请求计数。
+
+- 响应：`{ok, configReload, available:[slot], missing:[{slot,reason,nextSteps}]}`；
+  `available` / `missing` 按 `SlotKind::ALL` 顺序，六槽位必齐；
+- `reason` 与 `nextSteps` 直接取 `SlotBlocker::as_str()` / `next_steps()`，与
+  `slmStatusDetail` / `SLOT_UNAVAILABLE` / 启动告警同源（§4.4b、§18.9），诊断接口不自造原因；
+  `status` 语义沿用 §7.3 四态（`ready` 进 `available`；`degraded` / `unavailable` 进 `missing`）；
+- **实时口径**：每次请求即时读取 `SlotClient` 的内存健康态（连续失败禁用等运行期变化会反映），
+  但**配置文件变更仍不支持热加载**（§18.9）：`configReload` 固定为 `restart-required`，
+  改 `models` / `slots` 后必须重启 daemon 再查；插件配置改动不属于 core 配置，见下节；
+- 无本地槽位客户端时六槽位全进 `missing`，`reason=unbound`、`nextSteps` 指向补模型绑定，
+  不得把「没配置」显示成「就绪」。
+
+#### 适配器插件的设置与能力显示
+
+薄适配器可用**宿主原生配置 schema**（Cordis 接受 Standard Schema，如 schemastery）导出
+`Config`，让宿主设置页显示并校验插件配置项；`apply`（含配置更新触发的重新加载）时输出
+一份结构化能力报告到宿主日志：
+
+- **插件侧能力**：`govern` / `pre` / `delegate` / 观测开关等当前生效状态，以及 daemon 连通性；
+  daemon 不可用时「缺失项」必须给可执行下一步（检查 `socketPath`、启动 daemon），不得静默；
+- **core 侧能力**：调用 `GET /capabilities` 的 `available` / `missing`，原样呈现 `reason` 与
+  `nextSteps`；daemon 不可达时只报告 core 能力未知，不用插件开关冒充槽位绑定；
+- 配置改动由宿主按自身配置规则重载插件后重新报告（普通字段变化触发重启）；这只作用于
+  **插件进程内的开关**，不改变 core 配置的重启要求（§18.9）；
+- 报告走宿主日志，不注册工具、不改工具签名、不新增 MCP 能力，符合 §2 红线第 1 条与
+  §4.0a「不登记工具」。
 
 #### `pre` 接口（写侧）
 

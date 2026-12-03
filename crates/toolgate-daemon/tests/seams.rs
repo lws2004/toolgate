@@ -127,7 +127,7 @@ async fn govern_delegates_vision_over_socket() {
     let _ = std::fs::remove_file(&del_sock);
 }
 
-/// /stats 是只读聚合计数（§18.7）：不改变 govern 行为，只记录形状、字节、耗时与降级。
+/// /stats 是只读聚合计数（§18.7）：不改变 govern 行为，只记录形状、字节、估算 token、耗时与降级。
 #[tokio::test]
 async fn stats_reports_totals_shapes_and_degradations() {
     let socket = socket_path("stats");
@@ -143,6 +143,10 @@ async fn stats_reports_totals_shapes_and_degradations() {
     let v: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
     assert_eq!(v["totals"]["requests"], 0, "stats={v}");
     assert_eq!(v["totals"]["avgLatencyMs"], 0, "stats={v}");
+    assert_eq!(v["totals"]["estTokensIn"], 0, "stats={v}");
+    assert_eq!(v["totals"]["estTokensOut"], 0, "stats={v}");
+    assert_eq!(v["totals"]["estSavedTokens"], 0, "stats={v}");
+    assert_eq!(v["totals"]["p95LatencyMs"], 0, "stats={v}");
 
     // 一次 pass_through。
     let gov = r#"{"source":{"kind":"tool","tool":"read"},"content":[{"type":"text","text":"hello"}]}"#;
@@ -165,8 +169,33 @@ async fn stats_reports_totals_shapes_and_degradations() {
     let v: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
     assert_eq!(v["totals"]["requests"], 2, "stats={v}");
     assert!(v["totals"]["bytesIn"].as_u64().unwrap() > 0, "stats={v}");
+    // §18.7：4 B/token 折算，估算 token 与字节同源；清单压缩后 estSavedTokens 应为正。
+    assert_eq!(
+        v["totals"]["estTokensIn"],
+        v["totals"]["bytesIn"].as_u64().unwrap() / 4,
+        "stats={v}"
+    );
+    assert_eq!(
+        v["totals"]["estTokensOut"],
+        v["totals"]["bytesOut"].as_u64().unwrap() / 4,
+        "stats={v}"
+    );
+    // 净省符号取决于样本（短文本返回的 meta 可能大于请求），只校验字段为数值且等式成立。
+    let saved = v["totals"]["estSavedTokens"].as_i64().unwrap();
+    assert_eq!(
+        saved,
+        v["totals"]["estTokensIn"].as_u64().unwrap() as i64
+            - v["totals"]["estTokensOut"].as_u64().unwrap() as i64,
+        "stats={v}"
+    );
+    // 有 2 个样本时 P95 取较大者；字段须为数值（延迟可能不足 1ms 而为 0）。
+    assert!(v["totals"]["p95LatencyMs"].is_u64(), "stats={v}");
     assert!(
         v["byShape"]["listing"]["requests"].as_u64().unwrap() >= 1,
+        "stats={v}"
+    );
+    assert!(
+        v["byShape"]["listing"]["estTokensIn"].as_u64().unwrap() > 0,
         "stats={v}"
     );
     assert!(
@@ -183,6 +212,40 @@ async fn stats_reports_totals_shapes_and_degradations() {
     }
     assert_eq!(v["slots"]["rerank"]["local"], 0, "stats={v}");
     assert_eq!(v["slots"]["rerank"]["delegated"], 0, "stats={v}");
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// §18.7：能力诊断是只读面，六槽位必齐，缺失项带可执行下一步。
+#[tokio::test]
+async fn capabilities_reports_all_six_slots_over_socket() {
+    let socket = socket_path("capabilities");
+    let _ = std::fs::remove_file(&socket);
+    let sock = socket.clone();
+    tokio::spawn(async move {
+        let _ = toolgate_daemon::serve(&sock).await;
+    });
+
+    let resp = request(&socket, "GET", "/capabilities", "").await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    let v: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(v["ok"], true, "v={v}");
+    assert_eq!(v["configReload"], "restart-required", "v={v}");
+    let available = v["available"].as_array().expect("available 数组");
+    let missing = v["missing"].as_array().expect("missing 数组");
+    assert_eq!(available.len() + missing.len(), 6, "v={v}");
+    for item in missing {
+        assert!(
+            item.get("reason").and_then(|r| r.as_str()).is_some_and(|s| !s.is_empty()),
+            "missing 项缺 reason: {item}"
+        );
+        assert!(
+            item.get("nextSteps")
+                .and_then(|n| n.as_array())
+                .is_some_and(|a| !a.is_empty()),
+            "missing 项缺 nextSteps: {item}"
+        );
+    }
 
     let _ = std::fs::remove_file(&socket);
 }
