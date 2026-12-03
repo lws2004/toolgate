@@ -390,7 +390,7 @@ flowchart TD
         PreHook["写侧 hooks<br/>dsh tools/pre-execute<br/>pi beforeToolCall"]
     end
 
-    subgraph Daemon["📦 toolgate 常驻 daemon（Rust，进程外）"]
+    subgraph Daemon["📦 toolgate daemon（Rust，进程外，宿主管）"]
         Router["形状路由（L0 嗅探）<br/>按返回形状分派，免白名单"]
         subgraph Handlers["六类处理器"]
             H1["视觉"]

@@ -249,3 +249,31 @@ async fn capabilities_reports_all_six_slots_over_socket() {
 
     let _ = std::fs::remove_file(&socket);
 }
+
+/// §18.7 显式验证端点：响应形状固定（三态 outcome），不报错。
+#[tokio::test]
+async fn capabilities_verify_reports_fixed_shape() {
+    let socket = socket_path("capabilities-verify");
+    let _ = std::fs::remove_file(&socket);
+    let sock = socket.clone();
+    tokio::spawn(async move {
+        let _ = toolgate_daemon::serve(&sock).await;
+    });
+
+    let resp = request(&socket, "POST", "/capabilities/verify", r#"{"slots":["decide"]}"#).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    let v: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(v["ok"], true, "v={v}");
+    let results = v["results"].as_array().expect("results 数组");
+    assert_eq!(results.len(), 1, "v={v}");
+    assert_eq!(results[0]["slot"], "decide", "v={v}");
+    let outcome = results[0]["outcome"].as_str().expect("outcome 字符串");
+    assert!(matches!(outcome, "verified" | "failed" | "skipped"), "v={v}");
+    assert!(results[0]["state"].as_str().is_some_and(|s| !s.is_empty()), "v={v}");
+    // failed / skipped 必须带可行动原因；verified 可不带。
+    if outcome != "verified" {
+        assert!(results[0]["reason"].as_str().is_some_and(|s| !s.is_empty()), "v={v}");
+    }
+
+    let _ = std::fs::remove_file(&socket);
+}

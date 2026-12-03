@@ -11,6 +11,7 @@
 //! 六到七成），并在 1.2MB base64 处硬熔断。
 
 pub mod image_pipeline;
+pub mod ocr;
 
 use std::path::Path;
 

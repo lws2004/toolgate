@@ -1,0 +1,22 @@
+[package]
+name = "toolgate-table-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "表格结构识别 worker（PP-StructureV3）：经 stdin/stdout JSON 供 daemon 按需调用"
+
+[[bin]]
+name = "toolgate-table"
+path = "src/main.rs"
+
+# 本 crate 刻意不进 workspace（见根 Cargo.toml 的 exclude）：它依赖 oar-ocr / ONNX
+# Runtime，属 §19.6 可选层产物，默认构建不含。版本需与根 workspace 保持一致。
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# PP-StructureV3：PP-DocLayoutV3 版面 + 表格分类 + SLANeXt/SLANet+ 表格结构。
+# auto-download：首次调用自动下载模型并缓存（用户只付一次）。
+oar-ocr = { version = "0.11.1", features = ["auto-download"] }

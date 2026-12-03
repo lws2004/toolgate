@@ -47,7 +47,7 @@ pub struct VisionRequest {
 fn instruction(task: VisionTask) -> &'static str {
     match task {
         VisionTask::Describe => "描述这张图片的内容。",
-        VisionTask::Ocr => "提取图片中的文字与布局，只输出文字内容。",
+        VisionTask::Ocr => "提取图片中的文字与布局，只输出文字内容；若是表格，用 | 分隔单元格、每行一行。",
         VisionTask::Ground => {
             r#"找出图片中的界面元素，只输出一个合法 JSON 对象：{"boxes":[{"label":"...","bbox":[x,y,w,h]}]}；bbox 用原图像素坐标。"#
         }

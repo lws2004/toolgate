@@ -54,13 +54,29 @@ pub struct SystemOneQuestion {
 /// systemone 请求体。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SystemOneRequest {
+    /// 上游模型名（TypeSafe 官方 systemone 必填；本地服务忽略）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// 待判断的事实（字符串或对象）。
     pub state: Value,
     /// 问题集合：键为 q0、q1…，与输入问题顺序一一对应（保序、可回映）。
     pub questions: BTreeMap<String, SystemOneQuestion>,
-    /// 图片输入；只支持字符串形态（base64 或 data URI）。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<String>,
+    /// 媒体资产（官方 systemone 规范）：键为占位名，`state` 里引用该名。
+    /// 传图需同时带 `TypeSafe-Danger-Zone-Images: true` 请求头。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets: Option<BTreeMap<String, SystemOneAsset>>,
+}
+
+/// 官方 `assets` 里的单个图片资产。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemOneAsset {
+    /// 固定为 `image`。
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// 图片格式（png / jpeg / webp）。
+    pub format: String,
+    /// 原始字节的 base64（不带 data URI 前缀）。
+    pub data_base64: String,
 }
 
 /// 响应里的单个答案。
@@ -98,10 +114,45 @@ pub struct SystemOneResponse {
     pub model: Option<String>,
 }
 
+/// 规整 state：空值拒绝，非字符串序列化成字符串。
+///
+/// TypeSafe 官方 `state` 是 str（`_post_many` 发 `{'state': state}`），而 toolgate 侧
+/// 允许对象；实测对象与字符串形态的判定质量相近（0.978 / 0.983），故统一序列化为
+/// 字符串以对齐官方。空 state 一律拒绝——缺上下文会让判定几乎反转。
+fn normalize_state(state: &Value) -> Result<Value, ContractViolation> {
+    let empty = match state {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Object(m) => m.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    if empty {
+        return Err(ContractViolation {
+            code: CAPABILITY_MISMATCH,
+            fact: "state 为空：判定缺少上下文，空 state 会让结论失真".to_owned(),
+            next_steps: vec![
+                "把待判定的事实（错误文本 / 变更内容 / 候选列表）放进 state".to_owned(),
+                "state 不可省：它是判定的唯一上下文".to_owned(),
+            ],
+        });
+    }
+    Ok(match state {
+        Value::String(s) => Value::String(s.clone()),
+        other => Value::String(other.to_string()),
+    })
+}
+
 /// 把槽位输入翻译成 systemone 请求：问题按顺序映射到 q0、q1…（保序、可回映）。
 ///
 /// images 只接受字符串形态（base64 或 data URI）；其他形态按形状不符处理（§3.11）。
-pub fn build_request(input: &DecideInput) -> Result<SystemOneRequest, ContractViolation> {
+pub fn build_request(
+    input: &DecideInput,
+    model: Option<&str>,
+) -> Result<SystemOneRequest, ContractViolation> {
+    // state 是判定的唯一上下文：空则判定无依据（实测空 state 概率 0.09、有内容 0.98，
+    // 几乎判反）。缺上下文不静默发出去，直接按契约不符拒绝（§3.11）。
+    let state = normalize_state(&input.state)?;
     let mut questions = BTreeMap::new();
     for (index, question) in input.questions.iter().enumerate() {
         questions.insert(
@@ -114,11 +165,13 @@ pub fn build_request(input: &DecideInput) -> Result<SystemOneRequest, ContractVi
         );
     }
 
-    let mut images = Vec::new();
+    // 官方规范：图片走 assets（{name: {type:"image", format, data_base64}}），不是裸 images 数组；
+    // 且需带 `TypeSafe-Danger-Zone-Images: true` 请求头（client 在发请求时判断）。
+    let mut assets: BTreeMap<String, SystemOneAsset> = BTreeMap::new();
     if let Some(items) = input.images.as_deref() {
         for (index, image) in items.iter().enumerate() {
-            match image {
-                Value::String(text) => images.push(text.clone()),
+            let raw = match image {
+                Value::String(text) => text,
                 other => {
                     return Err(ContractViolation {
                         code: CAPABILITY_MISMATCH,
@@ -129,15 +182,46 @@ pub fn build_request(input: &DecideInput) -> Result<SystemOneRequest, ContractVi
                         next_steps: next_steps(),
                     });
                 }
-            }
+            };
+            let (format, data_base64) = split_data_uri(raw);
+            assets.insert(
+                format!("img{index}"),
+                SystemOneAsset {
+                    kind: "image".to_owned(),
+                    format,
+                    data_base64,
+                },
+            );
         }
     }
 
     Ok(SystemOneRequest {
-        state: input.state.clone(),
+        model: model.map(str::to_owned),
+        state,
         questions,
-        images,
+        assets: (!assets.is_empty()).then_some(assets),
     })
+}
+
+/// `data:image/png;base64,xxx` → (`png`, `xxx`)；裸 base64 默认按 png。
+fn split_data_uri(raw: &str) -> (String, String) {
+    if let Some(rest) = raw.strip_prefix("data:")
+        && let Some((meta, payload)) = rest.split_once(',')
+    {
+            let format = meta
+                .trim_start_matches("image/")
+                .split(';')
+                .next()
+                .filter(|f| !f.is_empty())
+                .unwrap_or("png")
+                .to_owned();
+        return (format, payload.trim().to_owned());
+    }
+    ("png".to_owned(), raw.trim().to_owned())
+}
+
+#[cfg(test)]
+fn _unused_next_steps_anchor() {
 }
 
 /// 把 systemone 响应翻译成槽位形状的 decide 输出。
@@ -197,7 +281,7 @@ pub fn parse_decide_output(
 /// 标签名，用标签名本身，不注入额外语义。`state` 写待分类文本。
 pub fn build_classify_request(
     input: &ClassifyInput,
-) -> Result<SystemOneRequest, ContractViolation> {
+    model: Option<&str>,) -> Result<SystemOneRequest, ContractViolation> {
     if input.text.is_empty() {
         return Err(classify_violation("classify 的 text 为空"));
     }
@@ -226,9 +310,10 @@ pub fn build_classify_request(
         },
     );
     Ok(SystemOneRequest {
+        model: model.map(str::to_owned),
         state: Value::String(input.text.clone()),
         questions,
-        images: Vec::new(),
+        assets: None,
     })
 }
 
@@ -333,7 +418,7 @@ mod tests {
     /// 请求构造：问题顺序 → q0/q1…，instructions 原文，type=noul。
     #[test]
     fn request_maps_questions_in_order() {
-        let request = build_request(&input(&["有错吗", "需要看图吗"])).expect("应当构造成功");
+        let request = build_request(&input(&["有错吗", "需要看图吗"]), None).expect("应当构造成功");
         assert_eq!(request.questions.len(), 2);
         let q0 = request.questions.get("q0").expect("应当有 q0");
         let q1 = request.questions.get("q1").expect("应当有 q1");
@@ -342,34 +427,82 @@ mod tests {
         assert_eq!(q0.kind, "noul");
         assert_eq!(q1.kind, "noul");
         assert_eq!(request.state, json!("一段构建日志"));
-        assert!(request.images.is_empty());
+        assert!(request.assets.is_none());
 
         let body = serde_json::to_value(&request).expect("应当能序列化");
         assert_eq!(body["questions"]["q0"]["type"], json!("noul"));
         assert_eq!(body["questions"]["q0"]["instructions"], json!("有错吗"));
         assert_eq!(body["questions"]["q1"]["instructions"], json!("需要看图吗"));
-        // 没有图片时不带 images 字段。
-        assert!(body.get("images").is_none());
+        // 没有图片时不带 assets 字段（官方规范字段名）。
+        assert!(body.get("assets").is_none());
+        assert!(body.get("images").is_none(), "不得再发非规范的裸 images 数组");
     }
 
-    /// 请求构造：images 只接受字符串形态。
+    /// 请求构造：图片按官方规范进 assets（data URI 拆出 format + base64）。
     #[test]
-    fn request_accepts_string_images_only() {
+    fn request_maps_images_to_official_assets() {
         let mut decide = input(&["有错吗"]);
-        decide.images = Some(vec![json!("data:image/png;base64,AAAA")]);
-        let request = build_request(&decide).expect("字符串图片应当构造成功");
-        assert_eq!(
-            request.images,
-            vec!["data:image/png;base64,AAAA".to_owned()]
-        );
+        decide.images = Some(vec![json!("data:image/jpeg;base64,AAAA")]);
+        let request = build_request(&decide, None).expect("字符串图片应当构造成功");
+        let assets = request.assets.expect("应生成 assets");
+        let a = assets.get("img0").expect("占位名 img0");
+        assert_eq!(a.kind, "image");
+        assert_eq!(a.format, "jpeg");
+        assert_eq!(a.data_base64, "AAAA");
 
+        // 裸 base64 默认按 png。
+        decide.images = Some(vec![json!("BBBB")]);
+        let req2 = build_request(&decide, None).unwrap();
+        assert_eq!(req2.assets.unwrap()["img0"].format, "png");
+
+        // 非字符串形态拒绝，并给下一步。
         decide.images = Some(vec![json!({"path": "/tmp/a.png"})]);
-        let violation = build_request(&decide).expect_err("对象形态图片应当被拒");
+        let violation = build_request(&decide, None).expect_err("对象形态图片应当被拒");
         assert_eq!(violation.code, "CAPABILITY_MISMATCH");
         assert!(!violation.next_steps.is_empty());
     }
 
     /// 响应解析：正常路径 noul → probability。
+    #[test]
+    fn empty_state_is_rejected() {
+        // state 是判定唯一上下文：空则拒绝（§3.11），不静默发出去让结论失真。
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let mut inp = input(&["有错吗"]);
+            inp.state = bad.clone();
+            let err = build_request(&inp, None).unwrap_err();
+            assert_eq!(err.code, CAPABILITY_MISMATCH, "state={bad} 应被拒绝");
+            assert!(!err.next_steps.is_empty(), "错误必须带可执行下一步");
+        }
+    }
+
+    #[test]
+    fn object_state_is_serialized_to_official_string() {
+        // 官方 state 是 str；对象序列化后发出（实测形态差异不影响判定质量）。
+        let mut inp = input(&["有错吗"]);
+        inp.state = serde_json::json!({ "exitCode": 1, "tail": "ERROR: timeout" });
+        let v = serde_json::to_value(build_request(&inp, None).unwrap()).unwrap();
+        let state = v["state"].as_str().expect("state 必须是字符串");
+        assert!(state.contains("exitCode") && state.contains("ERROR"));
+    }
+
+    #[test]
+    fn request_includes_official_model_field() {
+        // TypeSafe 官方 /v1/systemone 要求 {model, state, questions}；本地服务忽略 model，
+        // 但缺它就无法直连官方（jev_openrouter 的 _post_many 就发这三项）。
+        let req = build_request(&input(&["有错吗"]), Some("jev-1.14.0")).unwrap();
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["model"], serde_json::json!("jev-1.14.0"));
+        assert!(v["questions"]["q0"]["instructions"].is_string());
+        let none = build_request(&input(&["有错吗"]), None).unwrap();
+        assert!(serde_json::to_value(&none).unwrap().get("model").is_none());
+    }
+
     #[test]
     fn response_parses_noul_into_probability() {
         let response: SystemOneResponse = serde_json::from_value(json!({
@@ -477,7 +610,7 @@ mod tests {
     /// 请求构造：type=choice，criteria 是标签名 map，state 是待分类文本。
     #[test]
     fn classify_request_uses_choice_criteria_map() {
-        let request = build_classify_request(&classify_input()).expect("应当构造成功");
+        let request = build_classify_request(&classify_input(), None).expect("应当构造成功");
         assert_eq!(request.questions.len(), 1);
         let body = serde_json::to_value(&request).expect("应当能序列化");
         assert_eq!(body["questions"]["q0"]["type"], json!("choice"));
@@ -495,17 +628,17 @@ mod tests {
         let mut input = classify_input();
         input.text = String::new();
         assert_eq!(
-            build_classify_request(&input)
+            build_classify_request(&input, None)
                 .expect_err("空 text 应被拒")
                 .code,
             "CAPABILITY_MISMATCH"
         );
         input = classify_input();
         input.labels = vec!["only".to_owned()];
-        assert!(build_classify_request(&input).is_err());
+        assert!(build_classify_request(&input, None).is_err());
         input = classify_input();
         input.labels = vec!["dup".to_owned(), "dup".to_owned()];
-        assert!(build_classify_request(&input).is_err());
+        assert!(build_classify_request(&input, None).is_err());
     }
 
     /// 响应解析：probabilities → scores，confidence / choice 不参与。

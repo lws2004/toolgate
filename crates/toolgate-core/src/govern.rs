@@ -155,6 +155,21 @@ pub trait LocalSlots: Send + Sync {
     fn embed(&self, _texts: &[String]) -> Option<Vec<Vec<f64>>> {
         None
     }
+    /// 错误归因判定（§4.0a 错误处理器）：命名问题 → 概率，键与 ERROR_DECIDE_QUESTIONS 一致；
+    /// None 表示本地 decide 槽位不可用。
+    fn decide_error(&self, _text: &str) -> Option<Value> {
+        None
+    }
+    /// 本地视觉识别（§4.0a 视觉处理器）：输入是带 data URI 的 image content part，
+    /// 返回识别文字；None 表示本地 vision 槽位不可用或请求未携带字节。
+    fn vision(&self, _image: &Value) -> Option<String> {
+        None
+    }
+    /// 同 [`vision`](Self::vision)，但带元信息：`{ text, tableStructured?, tableVia? }`。
+    /// 默认实现退化为 `vision()`（无表格元信息），由实现方按需覆盖。
+    fn vision_meta(&self, image: &Value) -> Option<Value> {
+        self.vision(image).map(|t| json!({ "text": t }))
+    }
     /// 六个槽位的可用性快照（§7.3 四态）；None 表示无法判定，按全 unavailable 处理。
     fn slot_status(&self) -> Option<Value> {
         None
@@ -682,9 +697,9 @@ pub fn govern_with_slots(
         .map(|(s, _)| *s)
         .unwrap_or(deterministic);
     let mut resp = match shape {
-        Shape::Vision => process_vision(req, &intent, delegate),
+        Shape::Vision => process_vision(req, &intent, slots, delegate),
         Shape::LongText => process_long_text(req, spill, &intent, slots, delegate),
-        Shape::Error => process_error(req, &intent, delegate),
+        Shape::Error => process_error(req, &intent, slots, delegate),
         Shape::Listing => process_listing(req, &intent, slots, delegate),
         Shape::Structured => process_structured(req, &intent),
         Shape::MetaInfo => process_meta(req, &intent),
@@ -833,6 +848,7 @@ fn parse_shape_label(text: &str) -> Option<String> {
 fn process_vision(
     req: &GovernRequest,
     intent: &str,
+    slots: Option<&dyn LocalSlots>,
     delegate: Option<&dyn Delegate>,
 ) -> GovernResponse {
     // 先判 need_pixels（§4.0a ①/⑦）：要像素就保留原图块，绝不 base64 搬运。
@@ -880,12 +896,52 @@ fn process_vision(
         return resp;
     }
 
-    // 只要文字：反向委派宿主会话模型做 OCR / 描述（§18.7）。
-    let input = json!({
-        "instruction": "OCR 或描述这张图；只需文字的场景优先逐字转录，无法确认的内容如实说明。",
-        "images": facts,
+    // 只要文字：按 §3.8 顺序试本地 VLM 与反向委派。
+    // 本地 vision 只在请求显式携带字节（dataBase64）时可用——§18.7 规定 daemon 不持字节，
+    // 无字节的附件只能用委派（宿主持有原图）；此处不主动解码、不搬运。
+    let local_image = req.content.iter().find_map(|b| {
+        if !b.is_image() {
+            return None;
+        }
+        let data = b.data_base64.as_ref()?;
+        if data.trim().is_empty() {
+            return None;
+        }
+        let mime = b.mime_type.clone().unwrap_or_else(|| "image/png".to_owned());
+        Some(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{mime};base64,{data}") },
+        }))
     });
-    if let Some((text, model)) = call_delegate(req, delegate, "vision", input) {
+    let prefer = prefer_of(req);
+    let local_meta: std::cell::RefCell<Option<Value>> = std::cell::RefCell::new(None);
+    let local = || {
+        local_image.as_ref().and_then(|image| {
+            let v = slots.and_then(|s| s.vision_meta(image))?;
+            let text = v.get("text").and_then(Value::as_str)?.to_owned();
+            if text.trim().is_empty() {
+                return None;
+            }
+            *local_meta.borrow_mut() = Some(v);
+            Some(text)
+        })
+    };
+    let delegated = || {
+        let input = json!({
+            "instruction": "OCR 或描述这张图；只需文字的场景优先逐字转录，无法确认的内容如实说明。",
+            "images": facts,
+        });
+        call_delegate(req, delegate, "vision", input)
+            .map(|(text, model)| (text, SlotOrigin::Delegated, model))
+    };
+    let picked: Option<(String, SlotOrigin, Option<String>)> = if prefer.local_first() {
+        local()
+            .map(|t| (t, SlotOrigin::Local, Option::<String>::None))
+            .or_else(delegated)
+    } else {
+        delegated().or_else(|| local().map(|t| (t, SlotOrigin::Local, Option::<String>::None)))
+    };
+    if let Some((text, origin, model)) = picked {
         let mut blocks = Vec::new();
         for b in &req.content {
             if !b.is_image() {
@@ -893,23 +949,50 @@ fn process_vision(
             }
         }
         blocks.push(ContentBlock::text(text));
-        let mut resp = finish(
-            blocks,
-            json!({ "shape": "vision", "needPixels": false, "delegated": true, "model": model, "images": facts }),
-            intent,
-            Vec::new(),
-            false,
-            None,
-            None,
-        );
-        resp.meta["slmStatus"]["vision"] = json!("delegated");
+        let structured = match origin {
+            SlotOrigin::Local => {
+                let mut v = json!({ "shape": "vision", "needPixels": false, "local": true, "images": facts });
+                if let Some(m) = local_meta.borrow().as_ref() {
+                    for k in ["tableStructured", "tableVia"] {
+                        if let Some(val) = m.get(k) {
+                            v[k] = val.clone();
+                        }
+                    }
+                }
+                v
+            }
+            SlotOrigin::Delegated => json!({ "shape": "vision", "needPixels": false, "delegated": true, "model": model, "images": facts }),
+        };
+        let mut resp = finish(blocks, structured, intent, Vec::new(), false, None, None);
+        resp.meta["slmStatus"]["vision"] = json!(origin.status());
         return resp;
     }
 
     // 无委派或委派失败：保留原图（避免丢信息）+ 元信息告知降级（§3.8 / §4.6）。
-    let mut blocks = vec![ContentBlock::text(
-        "图片（元信息档）：已识别 image block；视觉槽位不可用，未做 OCR / 描述".to_owned(),
-    )];
+    // 走到这里说明本地槽位与反向委派都没给出文本。如实说明**两侧各自的状态**，
+    // 避免宿主误判成「toolgate 坏了」——常见原因是适配器未启用 delegate，或视觉模型
+    // 能力/配置不足（§3.11 / §18.7：降级要可行动，不制造疑惑）。
+    // 注意：slot_status 的 ready 只表示「绑定 + 来源 + 密钥」就绪，不代表能服务本次 task，
+    // 所以这里不直接写 ready，而是说「未产出结果」。
+    let local_state = slots
+        .and_then(|s| s.slot_status())
+        .and_then(|v| v.get("vision").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "unavailable".to_owned());
+    let local_desc = match local_state.as_str() {
+        "ready" => "本地视觉槽位已配置但未产出结果（可能不支持该任务）",
+        "degraded" => "本地视觉槽位降级",
+        _ => "本地视觉槽位不可用",
+    };
+    let delegate_state = if req.policy.as_ref().and_then(|p| p.delegate.as_ref()).is_some() {
+        "反向委派调用失败"
+    } else {
+        "反向委派未启用（适配器未挂载或 delegate=false）"
+    };
+    // 读者区分：这段进模型上下文，只写**模型能做的事**；「改配置 / 启用 delegate」是运维
+    // 动作，放在 `/capabilities` 给插件设置页读（§1.4.5 的可执行下一步按读者分层）。
+    let mut blocks = vec![ContentBlock::text(format!(
+        "图片（元信息档）：已识别 image block，未做 OCR / 描述。\n原因：{local_desc}；{delegate_state}。\n若你能直接查看该文件，用 meta 里的路径与尺寸；否则如实说明无法读取图片内容，不要猜测。"
+    ))];
     for b in &req.content {
         if b.is_image() {
             blocks.push(b.clone());
@@ -1258,6 +1341,7 @@ const ERROR_COMPRESS_TARGET_BYTES: usize = 16 * 1024;
 fn process_error(
     req: &GovernRequest,
     intent: &str,
+    slots: Option<&dyn LocalSlots>,
     delegate: Option<&dyn Delegate>,
 ) -> GovernResponse {
     let joined = join_text(&req.content);
@@ -1271,27 +1355,53 @@ fn process_error(
         joined.clone()
     };
 
-    // 反向委派 classify：只在保真窗口内进行（§18.7）。
+    // 错误归因：只在保真窗口内进行（§18.7）。按 §3.8 顺序试本地 decide 与反向委派。
     if !too_long {
-        let input = json!({
-            "instruction": "把错误归成三段式 JSON：{code,fact,reason,nextSteps:[...]}；nextSteps 给可执行下一步。",
-            "text": joined,
-        });
-        if let Some((reply, model)) = call_delegate(req, delegate, "classify", input) {
-            let parsed = serde_json::from_str::<Value>(reply.trim()).ok();
-            if let Some(view) = parsed.as_ref().and_then(error_view_from_json) {
-                let mut resp = finish(
-                    vec![ContentBlock::text(text.clone())],
-                    json!({ "shape": "error", "error": view.to_structured(), "delegated": true, "model": model }),
-                    intent,
-                    Vec::new(),
-                    true,
-                    None,
-                    None,
-                );
-                resp.meta["slmStatus"]["classify"] = json!("delegated");
-                return resp;
-            }
+        let delegated = || {
+            let input = json!({
+                "instruction": "把错误归成三段式 JSON：{code,fact,reason,nextSteps:[...]}；nextSteps 给可执行下一步。",
+                "text": joined,
+            });
+            call_delegate(req, delegate, "classify", input).and_then(|(reply, model)| {
+                serde_json::from_str::<Value>(reply.trim())
+                    .ok()
+                    .and_then(|v| error_view_from_json(&v))
+                    .map(|view| (view, SlotOrigin::Delegated, model))
+            })
+        };
+        let local = || {
+            slots
+                .and_then(|s| s.decide_error(&joined))
+                .and_then(|scores| error_view_from_decide(&joined, &scores))
+                .map(|v| (v, SlotOrigin::Local, None))
+        };
+        let prefer = prefer_of(req);
+        let attributed = if prefer.local_first() {
+            local().or_else(delegated)
+        } else {
+            delegated().or_else(local)
+        };
+        if let Some((view, origin, model)) = attributed {
+            let slot = if origin == SlotOrigin::Delegated {
+                "classify"
+            } else {
+                "decide"
+            };
+            let structured = match origin {
+                SlotOrigin::Local => json!({ "shape": "error", "error": view.to_structured(), "local": true }),
+                SlotOrigin::Delegated => json!({ "shape": "error", "error": view.to_structured(), "delegated": true, "model": model }),
+            };
+            let mut resp = finish(
+                vec![ContentBlock::text(text.clone())],
+                structured,
+                intent,
+                Vec::new(),
+                true,
+                None,
+                None,
+            );
+            resp.meta["slmStatus"][slot] = json!(origin.status());
+            return resp;
         }
     }
 
@@ -1613,6 +1723,31 @@ fn call_delegate(
         }
         _ => None,
     }
+}
+
+/// 错误归因的 decide 命名问题（§4.0a 错误处理器）。daemon 侧按此顺序发 DecideInput，
+/// core 侧按概率最高的类目选 reason 与 nextSteps；概率 < 0.6 不采纳（§7.2 门控下界）。
+pub const ERROR_DECIDE_QUESTIONS: [&str; 3] = ["input_error", "environment_error", "transient_error"];
+
+/// 从本地 decide 的概率映射成三段式 ErrorView：事实仍取自原文（保真），
+/// 原因与下一步按最高概率类目给出可执行项；无有效概率或形状不符返回 None。
+fn error_view_from_decide(text: &str, scores: &Value) -> Option<ErrorView> {
+    let (label, probability) = ERROR_DECIDE_QUESTIONS
+        .iter()
+        .filter_map(|q| scores.get(*q).and_then(Value::as_f64).map(|p| (*q, p)))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    if !probability.is_finite() || probability < 0.6 {
+        return None;
+    }
+    let (reason, next_step) = match label {
+        "input_error" => ("错误由输入参数或调用方式不符引起", "核对参数、路径与输入格式后重试"),
+        "environment_error" => ("错误由依赖服务或环境配置缺失引起", "检查依赖服务、端口与环境变量后重试"),
+        _ => ("错误疑似偶发（网络或时序）", "稍等后重跑一次；持续失败再查看完整日志"),
+    };
+    let mut view = error_view_from_text(text);
+    view.reason = reason.to_owned();
+    view.next_steps = vec![next_step.to_owned(), "仍无法定位时按上方完整错误栈逐项排查".to_owned()];
+    Some(view)
 }
 
 /// 从委派响应解析三段式 ErrorView（classify 任务）；形状不符返回 None。
@@ -2331,6 +2466,136 @@ exit code 3";
         assert_eq!(resp.content[0].text.as_deref(), Some(raw));
         assert_eq!(resp.structured_content["error"]["code"], json!("E3"));
         assert_eq!(resp.meta["slmStatus"]["classify"], json!("delegated"));
+    }
+
+    /// 本地 decide / vision 的可控槽位，专用于两处新接线测试。
+    struct DecideVisionSlots {
+        scores: Option<Value>,
+        vision: Option<&'static str>,
+    }
+    impl LocalSlots for DecideVisionSlots {
+        fn decide_error(&self, _text: &str) -> Option<Value> {
+            self.scores.clone()
+        }
+        fn vision(&self, image: &Value) -> Option<String> {
+            // 断言本地 vision 收到的是 data URI（§18.7 不传裸字节）。
+            let url = image.get("image_url")?.get("url")?.as_str()?;
+            if !url.starts_with("data:image/") {
+                return None;
+            }
+            self.vision.map(str::to_owned)
+        }
+    }
+
+    #[test]
+    fn error_uses_local_decide_when_local_preferred() {
+        let raw = "boom\nerror: kaboom\nexit code 3";
+        let mut req = req_text(raw);
+        req.policy = Some(Policy {
+            slm_prefer: Some("local".into()),
+            ..Default::default()
+        });
+        let slots = DecideVisionSlots {
+            scores: Some(json!({ "input_error": 0.91 })),
+            vision: None,
+        };
+        let resp = govern_with_slots(&req, &store("err-local-decide"), Some(&slots), None);
+        // 正文仍是原文（§4.0a 保真）；三段只进 structuredContent。
+        assert_eq!(resp.content[0].text.as_deref(), Some(raw));
+        assert_eq!(resp.meta["slmStatus"]["decide"], json!("local"));
+        let next = resp.structured_content["error"]["nextSteps"].as_array().unwrap();
+        assert!(next[0].as_str().unwrap().contains("核对参数"));
+    }
+
+    #[test]
+    fn error_local_decide_low_confidence_falls_back_to_l0() {
+        let raw = "boom\nerror: kaboom";
+        let mut req = req_text(raw);
+        req.policy = Some(Policy {
+            slm_prefer: Some("local".into()),
+            ..Default::default()
+        });
+        let slots = DecideVisionSlots {
+            scores: Some(json!({ "input_error": 0.3 })),
+            vision: None,
+        };
+        let resp = govern_with_slots(&req, &store("err-low-conf"), Some(&slots), None);
+        assert_eq!(resp.meta["slmStatus"]["decide"], json!("unavailable"));
+        assert!(resp.structured_content["error"]["nextSteps"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn vision_uses_local_slot_when_bytes_present_and_local_preferred() {
+        let mut req = image_req("summary", None);
+        req.content[0].data_base64 = Some("AA".into());
+        req.policy = Some(Policy {
+            slm_prefer: Some("local".into()),
+            ..Default::default()
+        });
+        let slots = DecideVisionSlots {
+            scores: None,
+            vision: Some("LOCAL-OCR"),
+        };
+        let resp = govern_with_slots(&req, &store("vision-local"), Some(&slots), None);
+        assert!(resp.content.iter().any(|b| b.text_str().contains("LOCAL-OCR")));
+        assert_eq!(resp.structured_content["local"], json!(true));
+        assert_eq!(resp.meta["slmStatus"]["vision"], json!("local"));
+        assert!(!resp.content.iter().any(|b| b.is_image()));
+    }
+
+    #[test]
+    fn vision_without_bytes_stays_on_delegate_path() {
+        let mut req = image_req("summary", None);
+        req.policy = Some(Policy {
+            slm_prefer: Some("local".into()),
+            delegate: Some(DelegateRef {
+                endpoint: "unix:/tmp/x.sock".into(),
+                token: None,
+            }),
+            ..Default::default()
+        });
+        let slots = DecideVisionSlots {
+            scores: None,
+            vision: Some("SHOULD-NOT-BE-CALLED"),
+        };
+        let d = MockDelegate {
+            task: "vision",
+            resp: Ok(json!({ "ok": true, "text": "HOST-OCR", "model": "host" })),
+        };
+        let resp = govern_with_slots(&req, &store("vision-no-bytes"), Some(&slots), Some(&d));
+        assert!(resp.content.iter().any(|b| b.text_str().contains("HOST-OCR")));
+        assert_eq!(resp.meta["slmStatus"]["vision"], json!("delegated"));
+    }
+
+    #[test]
+    fn vision_metadata_fallback_explains_both_sides() {
+        // 无字节 + 无委派 → 元信息档。文案要同时说明「本地没产出」与「反向委派未启用」，
+        // 避免宿主误判成 toolgate 故障而白折腾（§3.11 / §18.7）。
+        let mut req = image_req("summary", None);
+        // 显式不带委派：验证「未启用」分支的文案。
+        if let Some(p) = req.policy.as_mut() {
+            p.delegate = None;
+        }
+        let slots = DecideVisionSlots {
+            scores: None,
+            vision: None,
+        };
+        let resp = govern_with_slots(&req, &store("vision-meta"), Some(&slots), None);
+        let text = resp
+            .content
+            .iter()
+            .map(|b| b.text_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("元信息档"), "{text}");
+        assert!(text.contains("反向委派未启用"), "{text}");
+        assert!(text.contains("若你能直接查看该文件"), "{text}");
+        assert!(text.contains("不要猜测"), "{text}");
+        // 不能只写「视觉槽位不可用」而不给原因/下一步。
+        // 运维动作（config check / 启用 delegate）不进模型上下文。
+        assert!(!text.contains("toolgate config check"), "{text}");
+        assert!(!text.contains("启用适配器 delegate"), "{text}");
+        assert_eq!(resp.meta["slmStatus"]["vision"], json!("unavailable"));
     }
 
     #[test]

@@ -134,6 +134,7 @@ slm:
 | `slm.mode` | `auto` | 按槽位分档选择 embedded/http（§18.1） |
 | `slm.probe` | `first_use` | 能力校验时机：first_use / startup / off（§3.11） |
 | `slm.disable_after_failures` | `3` | 连续失败多少次禁用槽位（§3.11） |
+| `slm.recovery_cooldown_secs` | `60` | transient 禁用后的冷却秒数；到期进入半开 recovering，下一次真实调用探测（§3.11）；0 表示不自动恢复（回到硬禁用） |
 | `slm.embedded.backend` | `macOS mlx`（第一期） | 第一期只实现 macOS/MLX；Linux / Windows 见 §19.7 |
 | `slm.embedded.model_dir` | `~/.toolgate/models` | 模型权重目录 |
 | `slm.embedded.max_resident_models` | `2` | 热槽位 + 一个冷槽位（§18.1） |

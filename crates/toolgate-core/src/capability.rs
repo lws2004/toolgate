@@ -155,6 +155,10 @@ pub enum SlotBlocker {
     Disabled,
     /// 本次调用失败或超时，槽位本身仍可用（找到了模型但没有拿到结果）。
     CallFailed,
+    /// `api_key_env` 指向的环境变量未设置（资源失败，非配置错误，§18.9 第四层）。
+    ApiKeyMissing,
+    /// 模型声明了 `vision_tasks` 但不含本次请求的 task（能力不匹配，非调用失败）。
+    TaskNotSupported,
 }
 
 impl SlotBlocker {
@@ -165,6 +169,8 @@ impl SlotBlocker {
             Self::NoClient => "no_client",
             Self::Disabled => "disabled",
             Self::CallFailed => "call_failed",
+            Self::ApiKeyMissing => "api_key_missing",
+            Self::TaskNotSupported => "task_not_supported",
         }
     }
 
@@ -190,6 +196,14 @@ impl SlotBlocker {
             Self::CallFailed => &[
                 "检查该模型服务是否在监听、地址是否可连",
                 "确认服务可用后重试",
+            ],
+            Self::ApiKeyMissing => &[
+                "导出 api_key_env 指向的环境变量后重启 daemon",
+                "或删除该模型的 api_key_env 配置（若服务不需要认证）",
+            ],
+            Self::TaskNotSupported => &[
+                "换用支持该 task 的模型（vision_tasks 里加上它）",
+                "或改用文本路径：把图交给会话模型 / 走元信息档",
             ],
         }
     }

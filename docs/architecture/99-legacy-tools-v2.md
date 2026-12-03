@@ -342,8 +342,9 @@ L2/L3 按 image_kind 分流：
 
 图片转文本不是「一个 VL 模型包打天下」，而是本地多引擎编排（本机 `~/.ocr-tool` 程序实测，条件见下）：
 
-- **引擎分层与降级**：Tier1 RapidOCR（ONNX，常驻约 200ms，每行 bbox）→ Tier2 PaddleOCR-VL（复杂版面 / 低质 / 交叉复核）→ Tier3 视觉模型（描述、OCR 无字时兜底）→ 会话模型。上一档不可用或形状不符按 §3.8 / §3.11 降级告警。
-- **长图自动切块**：高度 > 3000px 时整图送检会被等比缩放失真——本机实测一张 12384px 长截图整图送检被压到约 181px 高、输出直接是乱码；改为按「边缘能量 + 前景占比」加权选空白带切点、逐块识别、按序去重拼接后，245 行长截图 0 缺失（本机 `~/.ocr-tool` 实测，原图 12384px）。阈值只有一处实现，切点算法移植自 dsh-vision-toolkit（MIT）。
+- **引擎分层与降级**：Tier1 `rusto-rs`（纯 Rust，PP-OCRv6，每行 bbox + 置信度）→ Tier2 PaddleOCR-VL / 视觉模型（复杂版面 / 低质 / 交叉复核）→ Tier3 会话模型。上一档不可用或形状不符按 §3.8 / §3.11 降级告警。
+- **表格结构**：需行列单元格时走独立 `toolgate-table` worker（PP-StructureV3：PP-DocLayoutV3 + SLANeXt/SLANet+），daemon 按需 spawn、经 stdin/stdout JSON 调用；worker 缺失/失败降级纯 OCR 文本并告知（§4.0a ⑧）。
+- **长图自动切块**：高度 > 3000px 时整图送检会被等比缩放失真——本机实测一张 12384px 长截图整图送检被压到约 181px 高、输出直接是乱码；改为按「边缘能量 + 前景占比」加权选空白带切点、逐块识别、按序去重拼接后，245 行长截图 0 缺失（本机 `~/.ocr-tool` 实测，原图 12384px）。阈值只有一处实现，切点算法移植自 dsh-vision-toolkit（MIT）。`rusto-rs` 自身对 12000px 长图能一次过（实测 E.8），但超长图仍以本切块为兜底。
 - **短文本交叉验证**：≤3 行、≤60 字符且含「数字夹字母」（如 6PTC）或「全大写缩写」（如 PTC）的疑似图标误识别 token，即使快引擎置信度达标也升 Tier2 复核（实例：三点菜单图标「⋯」被快引擎以 0.99 置信度读成「6」，本机实测）。
 - **语义兜底**：OCR 无字（照片 / 场景）或全部引擎失败时自动转描述档，结果标 `fallback_describe=true` + `fallback_reason`；`--profile fast` 不兜底。
 - **输出信封**：`metadata` 带 `engine / used_tier / elapsed_ms / boxes[{text,conf,box}] / cross_checked / cross_check_failed / fallback_describe`，供上层填 notices（低置信 / 未复核 / 降级）——与 §4.0a 视觉处理器约束⑤ 对应。

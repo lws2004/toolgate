@@ -163,6 +163,36 @@ async fn handle_image(
         vision_available,
         ruling.as_ref().map(|r| &r.facts),
     );
+    // §3.11：模型声明了 vision_tasks 却不含本次 task（如纯 OCR 模型被要求 describe）时，
+    // 按「能力不匹配」直接降级——不发必然失败的请求，也不把原因误报成 call_failed。
+    // 只对「真会调 vision」的计划生效；task 缺省时实际会退 Describe（见下方
+    // `plan.task.unwrap_or(VisionTask::Describe)`），所以按**实际会用**的 task 判断。
+    if matches!(
+        plan.outcome,
+        crate::read_path::ImageOutcome::TextUnderstanding | crate::read_path::ImageOutcome::Both
+    ) && let Some(tasks) = ctx.slm.as_ref().and_then(|c| c.declared_vision_tasks())
+        && !tasks
+            .iter()
+            .any(|t| t == plan.task.unwrap_or(VisionTask::Describe).as_str())
+    {
+        let fallback = if ctx.upstream_vision {
+            crate::notice::SlotFallback::Mechanical
+        } else {
+            crate::notice::SlotFallback::Metadata
+        };
+        plan.outcome = if ctx.upstream_vision {
+            crate::read_path::ImageOutcome::Original
+        } else {
+            crate::read_path::ImageOutcome::Metadata
+        };
+        plan.task = None;
+        plan.need_pixels = None;
+        plan.notices.push(Notice::SlotUnavailable {
+            slot: "vision".to_owned(),
+            fallback,
+            reason: Some(crate::capability::SlotBlocker::TaskNotSupported),
+        });
+    }
     // §7.3：绑定了 decide 却拿不到判定（构建未含协议客户端或调用失败）时如实告知；
     // 「判定缺失」与「判定为 unknown」是两回事，调用方需要能区分（§4.6 诚实）。
     // plan_image 在判定缺位时已产 decide 告知，这里只补原因、不重复同一条。
@@ -1065,7 +1095,9 @@ mod tests {
         };
         assert!(body.contains("[SLOT_UNAVAILABLE]"));
         assert!(body.contains("[图片文件] shot.png"));
-        assert!(body.contains("配置 vision 槽位后重试"));
+        // 模型可见文案只给模型能做的；运维动作（配置槽位）不进模型上下文。
+        assert!(body.contains("若你能直接查看该文件"));
+        assert!(!body.contains("配置 vision 槽位后重试"));
         assert!(!body.contains("/Users/"));
         assert!(resp.content.iter().all(|c| matches!(c, Content::Text(_))));
         assert_eq!(resp.meta["kind"], json!("image"));
@@ -1128,6 +1160,44 @@ mod tests {
         assert!(
             structured_notices.contains("decide"),
             "{structured_notices}"
+        );
+        let _ = std::fs::remove_dir_all(ctx.cwd);
+    }
+
+    #[cfg(feature = "external-protocols")]
+    #[tokio::test]
+    async fn image_task_not_supported_degrades_with_task_not_supported_reason() {
+        // 模型声明 vision_tasks: [ocr]，但本次需要 describe（无 decide → 缺省 Describe）。
+        // 必须按「能力不匹配」降级并给出 task_not_supported，而不是发起必然失败的请求、
+        // 再把原因误报成 call_failed（§3.11 / §1.4.5）。
+        let (mut ctx, file) = ctx_with_png("task-not-supported");
+        ctx.upstream_vision = true;
+        let cfg = crate::config::parse_config(
+            "models:\n  llm:\n    source: openai\n    base_url: http://127.0.0.1:8090/v1\n    model: ocr-only\n    path: /tmp/model\n    serves: [vision]\n    vision_tasks: [ocr]\n",
+            "test.yaml",
+        )
+        .expect("配置应当解析成功");
+        ctx.slm = Some(std::sync::Arc::new(crate::slm::SlotClient::new(cfg)));
+        let resp = run(
+            &json!({ "path": file.to_str().unwrap(), "intent": "structured" }),
+            &ctx,
+        )
+        .await
+        .expect("read ok");
+        // 上游收图 → 退原图，并如实告知。
+        assert!(
+            resp.content
+                .iter()
+                .any(|c| matches!(c, Content::Image { .. }))
+        );
+        let notices = resp.meta["notices"].to_string();
+        assert!(
+            notices.contains("task_not_supported"),
+            "应报 task_not_supported，实际：{notices}"
+        );
+        assert!(
+            !notices.contains("call_failed"),
+            "不应把能力不匹配误报为调用失败：{notices}"
         );
         let _ = std::fs::remove_dir_all(ctx.cwd);
     }

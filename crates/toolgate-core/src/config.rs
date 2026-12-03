@@ -241,6 +241,9 @@ pub struct ModelConfig {
     pub allow_remote: bool,
     /// 该模型声明能服务的槽位（§3.10）；缺省空。
     pub serves: Vec<SlotKind>,
+    /// 该模型声明支持的 vision task（§3.2 / §3.11）：`ocr` / `describe` / `ground` / `classify`。
+    /// 缺省表示未声明——按「声明不是承诺」处理（首次使用校验、失败降级并告警）。
+    pub vision_tasks: Option<Vec<String>>,
 }
 
 /// 模型清单里的一项（§3.10）。
@@ -281,6 +284,8 @@ pub struct SlmConfig {
     pub probe: Option<ProbeTiming>,
     /// 连续失败多少次禁用槽位。
     pub disable_after_failures: Option<u32>,
+    /// transient 禁用后的冷却秒数（§3.11 / 附录 D）；0 表示不自动恢复。
+    pub recovery_cooldown_secs: Option<u64>,
     /// 进程内加载配置。
     pub embedded: Option<EmbeddedConfig>,
     /// 进程外服务配置。
@@ -558,9 +563,10 @@ const SNAPSHOT_FIELDS: &str =
 const LOGGING_FIELDS: &str = "level";
 /// 模型配置合法字段。
 const MODEL_FIELDS: &str =
-    "source / mode / adapter / path / base_url / model / api_key_env / allow_remote / serves";
+    "source / mode / adapter / path / base_url / model / api_key_env / allow_remote / serves / vision_tasks";
 /// SLM 段合法字段。
-const SLM_FIELDS: &str = "mode / probe / disable_after_failures / embedded / http";
+const SLM_FIELDS: &str =
+    "mode / probe / disable_after_failures / recovery_cooldown_secs / embedded / http";
 /// embedded 段合法字段。
 const EMBEDDED_FIELDS: &str = "backend / model_dir / max_resident_models / idle_ttl_seconds";
 /// http 段合法字段。
@@ -858,7 +864,6 @@ fn validate_model(entry: &ModelEntry, slm: &SlmConfig, errors: &mut Vec<ConfigEr
     validate_model_base_url(entry, slm, source, errors, &prefix);
     let mode = validate_model_mode(entry, slm, errors);
     validate_model_mode_conflict(source, mode, errors, &prefix);
-    validate_model_api_key_env(entry, errors, &prefix);
 }
 
 /// 解析并校验模型来源；source 为 local 时必须给出权重路径（§18.1）。
@@ -962,21 +967,6 @@ fn validate_model_mode_conflict(
     }
 }
 
-/// api_key_env 指向的环境变量必须在启动环境中存在（§18.1）。
-fn validate_model_api_key_env(entry: &ModelEntry, errors: &mut Vec<ConfigError>, prefix: &str) {
-    let Some(var_name) = &entry.config.api_key_env else {
-        return;
-    };
-    if std::env::var(var_name.as_str()).is_err() {
-        errors.push(ConfigError {
-            code: "CONFIG_MISSING_ENV".to_owned(),
-            field: format!("{prefix}.api_key_env"),
-            value: Some(var_name.clone()),
-            expected: "已在启动环境中设置的环境变量".to_owned(),
-            fix: "导出该环境变量后再启动，或删除 api_key_env 配置".to_owned(),
-        });
-    }
-}
 
 /// 读取配置文件并解析；文件不存在返回 Ok(None)（无配置文件也能启动，附录 D）。
 pub fn load_config(path: &Path) -> Result<Option<ResolvedConfig>, ConfigErrors> {
@@ -1130,6 +1120,7 @@ fn parse_model_config(map: &Mapping, prefix: &str, errors: &mut Vec<ConfigError>
         api_key_env: None,
         allow_remote: false,
         serves: Vec::new(),
+        vision_tasks: None,
     };
     for (key, value) in map.iter() {
         let field = format!("{prefix}.{key}");
@@ -1152,6 +1143,14 @@ fn parse_model_config(map: &Mapping, prefix: &str, errors: &mut Vec<ConfigError>
             "api_key_env" => config.api_key_env = as_string(value, &field, errors),
             "allow_remote" => config.allow_remote = as_bool(value, &field, errors),
             "serves" => config.serves = parse_serves(value, &field, errors),
+            "vision_tasks" => {
+                config.vision_tasks = Some(parse_string_list(
+                    value,
+                    &field,
+                    &["ocr", "describe", "ground", "classify"],
+                    errors,
+                ))
+            }
             _ => errors.push(ConfigError {
                 code: "CONFIG_UNKNOWN_FIELD".to_owned(),
                 field,
@@ -1162,6 +1161,54 @@ fn parse_model_config(map: &Mapping, prefix: &str, errors: &mut Vec<ConfigError>
         }
     }
     config
+}
+
+/// 解析字符串枚举数组（如 vision_tasks）：每个值必须落在 allowed 内，否则报错。
+fn parse_string_list(
+    value: &YamlValue,
+    field: &str,
+    allowed: &[&str],
+    errors: &mut Vec<ConfigError>,
+) -> Vec<String> {
+    let items = match value {
+        YamlValue::Sequence(items) => items,
+        other => {
+            errors.push(ConfigError {
+                code: "CONFIG_TYPE".to_owned(),
+                field: field.to_owned(),
+                value: Some(value_repr(other)),
+                expected: "字符串数组".to_owned(),
+                fix: "改为数组形态，如 [ocr] 或 [ocr, describe]".to_owned(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str() else {
+            errors.push(ConfigError {
+                code: "CONFIG_TYPE".to_owned(),
+                field: field.to_owned(),
+                value: Some(value_repr(item)),
+                expected: "字符串".to_owned(),
+                fix: format!("数组元素必须是 {} 之一", allowed.join(" / ")),
+            });
+            continue;
+        };
+        let v = text.trim().to_ascii_lowercase();
+        if !allowed.contains(&v.as_str()) {
+            errors.push(ConfigError {
+                code: "CONFIG_INVALID_VALUE".to_owned(),
+                field: field.to_owned(),
+                value: Some(text.to_owned()),
+                expected: allowed.join(" / "),
+                fix: "只填该模型确实支持的 task，别写全量".to_owned(),
+            });
+            continue;
+        }
+        out.push(v);
+    }
+    out
 }
 
 /// 解析 serves：必须是槽位名数组（§3.10）。
@@ -1235,6 +1282,7 @@ fn parse_slm(value: Option<&YamlValue>, errors: &mut Vec<ConfigError>) -> SlmCon
         mode: None,
         probe: None,
         disable_after_failures: None,
+        recovery_cooldown_secs: None,
         embedded: None,
         http: None,
     };
@@ -1257,6 +1305,9 @@ fn parse_slm(value: Option<&YamlValue>, errors: &mut Vec<ConfigError>) -> SlmCon
                 slm.probe = parse_enum_value(value, &field, PROBE_VALUES, parse_probe_value, errors)
             }
             "disable_after_failures" => slm.disable_after_failures = as_u32(value, &field, errors),
+            "recovery_cooldown_secs" => {
+                slm.recovery_cooldown_secs = as_u64(value, &field, errors)
+            }
             "embedded" => slm.embedded = parse_embedded(value, &field, errors),
             "http" => slm.http = parse_http(value, &field, errors),
             _ => errors.push(ConfigError {
@@ -2397,6 +2448,22 @@ mod tests {
         assert_eq!(config.snapshot.gc_interval_hours, 24);
     }
 
+    /// §3.11 / 附录 D：slm.recovery_cooldown_secs 解析，0 与未知字段行为。
+    #[test]
+    fn slm_recovery_cooldown_parses() {
+        let config = parse_config(
+            "slm:\n  recovery_cooldown_secs: 0\n  disable_after_failures: 5\n",
+            "test.yaml",
+        )
+        .expect("slm 冷却字段应被接受");
+        assert_eq!(config.slm.recovery_cooldown_secs, Some(0));
+        assert_eq!(config.slm.disable_after_failures, Some(5));
+
+        let unknown = parse_config("slm:\n  recovery_cooldown: 9\n", "test.yaml")
+            .expect_err("未知字段应被拒绝");
+        assert!(unknown.items.iter().any(|e| e.code == "CONFIG_UNKNOWN_FIELD"));
+    }
+
     /// 附录 D：snapshot 段自定义值生效。
     #[test]
     fn snapshot_overrides_applied() {
@@ -2699,17 +2766,18 @@ mod tests {
 
     /// §18.9：api_key_env 未设置被拒，且只回显变量名不回显密钥值。
     #[test]
-    fn missing_api_key_env_is_rejected() {
-        let errors = errors_of(
+    fn missing_api_key_env_degrades_not_rejects() {
+        // §18.9 第四层：环境变量缺失属资源失败，不拒绝启动——由槽位降级
+        // （SlotBlocker::ApiKeyMissing）并在 /capabilities 与启动告警里告知。
+        let config = parse_config(
             "models:\n  jev:\n    source: openai\n    base_url: http://127.0.0.1:8080/v1/chat/completions\n    api_key_env: TOOLGATE_TEST_KEY_ABSENT_9F3A\n",
-        );
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].code, "CONFIG_MISSING_ENV");
+            "test.yaml",
+        )
+        .expect("缺失环境变量不应报配置错误（应降级，§18.9 第四层）");
         assert_eq!(
-            errors[0].value.as_deref(),
+            config.models[0].config.api_key_env.as_deref(),
             Some("TOOLGATE_TEST_KEY_ABSENT_9F3A")
         );
-        assert_eq!(errors[0].field, "models.jev.api_key_env");
     }
 
     /// ADR 0007：`source: rerank` 可解析、走 native、属外部来源。
@@ -2854,6 +2922,7 @@ mod tests {
             api_key_env: None,
             allow_remote: false,
             serves: Vec::new(),
+            vision_tasks: None,
         };
         assert_eq!(
             resolve_adapter(&local, SlotKind::Classify, ModelSource::Local),

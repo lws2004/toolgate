@@ -553,23 +553,25 @@ _meta 即可。pi 侧对应 model.inputLimits.images。
 
 ### 18.2 通信网关的三种形态
 
-重新定位后，对外接入收口为「一个常驻 daemon + 各宿主薄适配器」：
+重新定位后，对外接入收口为「宿主管 daemon + 各宿主薄适配器」：
 
 | 形态 | 状态 | 用途 |
 |---|---|---|
-| 常驻 daemon（HTTP / Unix socket，提供 `govern` + `pre`） | 目标形态 | 主路径，多 agent 共享一个实例；调用方持有连接并复用（§18.7） |
-| 宿主薄适配器（独立仓，一期 pi / dsh） | 目标形态 | 挂宿主接缝 → 转 `govern`/`pre` → 写回；零执行逻辑；可选按需拉起本信任域的 daemon 实例（见下） |
+| 宿主管 daemon（HTTP / Unix socket，提供 `govern` + `pre`） | 唯一目标形态 | 主路径，由宿主薄适配器按需拉起、空闲退出、配置变更自动重启；调用方持有连接并复用（§18.7） |
+| 宿主薄适配器（独立仓，一期 pi / dsh） | 目标形态 | 挂宿主接缝 → 转 `govern`/`pre` → 写回；零执行逻辑；负责拉起 / 重启本信任域的 daemon 实例（见下） |
 | MCP Server（stdio，六个工具） | **下线**（可保留 `serve` 仅作调试通道，见 §8） | 不再作为对外集成主路径 |
 | 插件 SDK（在宿主进程内跑工具） | **不做** | 见下 |
 
 **为什么不做「插件 SDK」（原判断仍成立）**：插件形态意味着工具跑在宿主进程内、共享宿主
-生命周期与故障面；本架构要的是**进程外、可独立升级、多宿主共享**的增强服务，故一律走
+生命周期与故障面；本架构要的是**进程外、可独立升级**的增强服务，故一律走
 「daemon + 薄适配器」，适配器只搬运、不含工具实现（决策 2：核心仓零框架依赖）。
 
-**daemon 的进程仍进程外，但「谁拉起」可由调用方选择**：常驻（外部服务管理器托管）与按需
-拉起（适配器在首次调用时 spawn、空闲退出）是同一接缝的两种生命周期，不改变 govern/pre
-契约与信任域模型（§8.5）。按需拉起只管理自己 spawn 的实例，不 kill 外部 daemon；缓存与
-槽位预热会随实例退出丢失，按 §16 / §3.8 降级处理，不因此改变治理决策。
+**daemon 进程外，生命周期归宿主适配器管**：daemon 由适配器按需拉起（首次调用时 spawn）、
+空闲退出、配置变更时由适配器 `stop` + `ensure` 自动重启。**不再有「外部服务管理器托管的
+常驻实例」这一档**（2026-12-03 收敛：一期只有单宿主在跑，多宿主共享带来的「不能中断别的
+会话」约束不再成立；保留两档只为不存在的场景付重启开关的复杂度）。`serve` 二进制仍可
+手工启动作调试通道，但不属于受支持的部署形态。缓存与槽位预热随实例退出丢失，按 §16 /
+§3.8 降级处理，不因此改变治理决策。
 
 **一个 server 实例 = 一个信任域。** 隔离配置（§8.5）是进程级、改配置要重启（§8.8），所以同一个实例不能同时服务「需要 none 档」与「需要 raw 档」的两个 agent。多信任域的正确做法是**多实例**，各自持有自己的配置；多个实例可以共享同一个进程外 SLM 服务（§18.1），避免重复加载模型。这条同时解释了为什么 §18.2 的「跨 agent 复用」指的是同一信任域内的复用。
 
@@ -706,8 +708,8 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 2. **DSH 配置**：装 `tools/post-execute` 与 `tools/pre-execute` 钩子（注册在宿主侧），
    钩子回调指向常驻 daemon 的本地回环地址；不注册 MCP server、无工具声明。
 3. **pi 配置**：装 `afterToolCall` / `beforeToolCall` 扩展，回调同上。
-4. **多宿主共享**：pi、dsh 共用同一个常驻 daemon（§18.1 的外部模型来源或反向委派），
-   不各自加载模型。
+4. **各宿主管自己的实例**：pi、dsh 各自按需拉起 daemon 实例（§18.2 唯一形态），不共享
+   同一 daemon 进程；多个实例可共享同一进程外 SLM 服务（§18.1），避免重复加载模型。
 5. **一期范围**：只做 pi 与 dsh；其他宿主按同一接缝模型扩展，不在本期。pi 内置工具无 `task` / `search` 聚合，一期**不覆盖**这两类，只增强 read / bash / edit / write / grep / find / ls 的返回。
 6. **嵌套结果不治理**：宿主若给工具调用带嵌套标记（如 DSH PTC 的 `exec.parent` 非空），其结果只回外层程序、不进模型上下文，因此不请求 `govern`；只治理最终进上下文的外层结果。这是适配器契约，不得当作漏治理「修复」——双层治理会让一次调用耗时翻倍，且治理对象错误。
 
@@ -845,8 +847,11 @@ daemon 暴露**只读诊断接口**，供薄适配器在宿主设置页显示「
 它与 `/health` / `/stats` 同属运维只读面，**不属于** §4.0a / §18.6 的两个接缝，不承接工具
 输入、不参与治理决策、不回写模型上下文、不计入 `/stats` 的请求计数。
 
-- 响应：`{ok, configReload, available:[slot], missing:[{slot,reason,nextSteps}]}`；
-  `available` / `missing` 按 `SlotKind::ALL` 顺序，六槽位必齐；
+- 响应：`{ok, configReload, available:[slot], missing:[{slot,state,failureCount,reason,nextSteps}]}`；
+  `available` / `missing` 按 `SlotKind::ALL` 顺序，六槽位必齐；细粒度字段取自
+  `SlotHealth`（§3.11）：`state` 是内部四态 `declared|verified|degraded|disabled`
+  加 `recovering`（冷却到期、待下一次调用探测），`failureCount` 是连续失败计数；
+  `recovering` 在对外 `slmStatus`（§7.3）仍映射为 `degraded`，不是第五态；
 - `reason` 与 `nextSteps` 直接取 `SlotBlocker::as_str()` / `next_steps()`，与
   `slmStatusDetail` / `SLOT_UNAVAILABLE` / 启动告警同源（§4.4b、§18.9），诊断接口不自造原因；
   `status` 语义沿用 §7.3 四态（`ready` 进 `available`；`degraded` / `unavailable` 进 `missing`）；
@@ -856,12 +861,38 @@ daemon 暴露**只读诊断接口**，供薄适配器在宿主设置页显示「
 - 无本地槽位客户端时六槽位全进 `missing`，`reason=unbound`、`nextSteps` 指向补模型绑定，
   不得把「没配置」显示成「就绪」。
 
+#### 验证端点（`POST /capabilities/verify`，运维管理面）
+
+诊断之外提供一个**显式验证**端点，供设置页「验证」按钮触发一次真实调用，确认槽位
+当前是否可用（例如改了外部模型服务、或希望立刻确认 transient 槽位已恢复）。
+它与 `/capabilities` 同属**运维管理面**：不是 MCP 工具、不承接工具输入、不参与治理
+决策、不回写模型上下文（同 §18.7 对只读诊断面的定性）。
+
+- 请求：`{slots?: [slot]}`；空或省略表示六个已绑定槽位全验；
+- 处理：对每个选中槽位用**最小样本**真实调用一次（各槽位样本见下），强制绕过
+  `disabled` 准入做一次探测——这是显式人工动作，不是模型可触发的隐式重试；
+  - 样本：classify 用两个标签、decide 用一个命名问题、summarize 用一句短文本、
+    rerank 用两个候选、embedding 用一条文本；vision 需调用方携带 `dataBase64`，
+    无字节时返回 `skipped` 并给下一步，不构造假图；
+  - 成功 → 状态回 `verified`、计数清零；失败 → 按 §3.11 的 `FailureKind` 写回
+    （transient 重置冷却 / shape mismatch 硬禁用）；
+- 响应：`{ok, results:[{slot, outcome:"verified|failed|skipped", state, reason?, nextSteps?}]}`；
+  `reason` / `nextSteps` 复用 `SlotBlocker` 与调用失败的 `SlotCallError`，不在端点另造；
+- 边界：同步等待真实调用（复用 daemon 专属 Runtime 的 `run`，§18.1），单次有界；
+  只影响进程内健康状态，不改配置、不持久化（§22.5）；配置变更仍需重启（§18.9）；
+- 操作来源：仅由宿主设置页的浏览器半侧（§18.7 适配器插件的设置与能力显示）调用；
+  与 `govern` / `pre` 接缝无关，不计入 `/stats` 请求数。
+
 #### 适配器插件的设置与能力显示
 
 薄适配器可用**宿主原生配置 schema**（Cordis 接受 Standard Schema，如 schemastery）导出
 `Config`，让宿主设置页显示并校验插件配置项；`apply`（含配置更新触发的重新加载）时输出
 一份结构化能力报告到宿主日志：
 
+- **验证按钮**：设置页在浏览器半侧注册 `plugins.detail.actions`（DSH 官方插件页扩展点），
+  仅在本包详情页显示。点击触发 `POST /capabilities/verify`，把每个槽位的
+  `outcome` / `state` / `reason` 渲染在页面内；验证是用户显式动作，不经配置写回、
+  不触发 daemon 重启，与「设置页写回槽位配置」是两条独立路径；
 - **插件侧能力**：`govern` / `pre` / `delegate` / 观测开关等当前生效状态，以及 daemon 连通性；
   daemon 不可用时「缺失项」必须给可执行下一步（检查 `socketPath`、启动 daemon），不得静默；
 - **core 侧能力**：调用 `GET /capabilities` 的 `available` / `missing`，原样呈现 `reason` 与
@@ -874,17 +905,21 @@ daemon 暴露**只读诊断接口**，供薄适配器在宿主设置页显示「
 **插件配置槽位与生效边界**：设置页可暴露六个槽位的模型绑定字段（`source` / `base_url` /
 `model` / `serves` / `api_key_env`），保存时写入 core 配置文件（默认 `~/.toolgate/config.yaml`），
 写前调用 `toolgate config check --json` 校验：校验失败不落盘、不重启，并回显可执行错误；
-成功后再触发生效。core 配置仍不支持热加载（§18.9），因此分两种生命周期：
+成功后**自动按需重启生效**。core 配置仍不支持热加载（§18.9），但 daemon 生命周期归宿主
+适配器管（§18.2 唯一形态），所以重启是自动的：
 
-- 插件**自己 spawn 的实例**（`daemonManage=true`，§18.2）：插件可 `stop` + `ensure` 重启它，
-  只影响本信任域，不 kill 外部 daemon；
-- **外部常驻实例**：默认不重启，报告「已保存，下一次 daemon 启动时生效」；只有显式开启
-  `allowSharedDaemonRestart` 才允许经服务管理器 kickstart，避免一个 agent 的设置页中断其他会话。
+- 配置**真有变化**（`writeSlotConfig` 的 `changed=true`）→ 适配器 `stop` + `ensure` 重启
+  自己拉起的实例；实例此刻已空闲退出时，下次首次调用自然 spawn 新实例读新配置——两条路
+  都自动生效，不需要人工介入；
+- 配置**无变化**或**校验失败** → 不写盘、不重启（按需，不付无效重启）。
+
+**不再有「外部常驻实例 / `allowSharedDaemonRestart`」这一档**（2026-12-03 收敛，§18.2）：
+单宿主部署下不存在「重启会中断别的会话」约束，保留该开关只为不存在的场景付复杂度。
 
 **未配置不是错误**：槽位字段全空时不写配置、不改接缝、不阻断治理，按 §3.8 的
 本地 SLM → 宿主委派 → L0 降级链继续工作。实时回显只反映「当前 daemon 已生效能力」
-（`GET /capabilities`），并区分「已保存待重启」与「当前生效」两态；设置页保存后由宿主重载
-插件重新报告，运行期以有界间隔刷新，定时器在插件卸载时清理。
+（`GET /capabilities`）；自动重启后由宿主重载插件重新报告，运行期以有界间隔刷新，定时器
+在插件卸载时清理。
 
 #### `pre` 接口（写侧）
 
@@ -1067,6 +1102,8 @@ toolgate config check --config ~/.toolgate/config.yaml
 
 #### 资源失败的降级与告知
 
+**`api_key_env` 指向的环境变量未设置属资源失败，不是配置错误**（2026-12-03 校正）：此前它被当作 `CONFIG_MISSING_ENV` 硬错误、直接拒绝启动，导致「一个槽位的 key 没导出」把整个 daemon 挡在门外。现在改为 `SlotBlocker::ApiKeyMissing`——配置校验通过、daemon 正常启动、该槽位标 `unavailable`，原因与 nextSteps 经 `GET /capabilities` 暴露给插件设置页（「导出 api_key_env 指向的环境变量后重启 daemon」/「或删除该模型的 api_key_env 配置」），启动告警同步输出。恢复 key 后重启即 `available`。
+
 - 槽位不可用 → 该能力降级（§3.8），工具继续工作；
 - 降级必须写进启动日志与 `toolgate list` 的槽位状态（模型、来源、可用性）；
 - **不因资源失败而放宽配置校验**：配置错误（如 mode/source 冲突）不会因为「模型反正没装」而放过。
@@ -1119,11 +1156,15 @@ cargo build --release    # 产出一个可执行文件，无运行时依赖
 对比：Node 工具要 node + node_modules，Python 工具要解释器 + venv。
 「本地常驻工具」的分发成本直接决定它会不会被真的装上去。
 
-**默认构建就是纯 L0 版**（§1.5 的默认层，依赖清单见 §19.6）。**这个卖点只对它成立。** 带 SLM 的发行版需要模型后端：llama.cpp 是 C++ 动态库，MLX 是 Apple 框架，二者都会引入平台绑定。所以发行形态分两类：
+**默认构建含视觉可选层（2026-12-03 起）**：`vision-native` / `vision-native-table` 已改为默认
+开启（用户要求「每次同步构建完整版」），因为 rusto-rs 是纯 Rust、不破坏单二进制（§19.3），
+表格 worker 又是独立子进程、不进主二进制。**纯 L0 版仍可达**：`cargo build --release --no-default-features`
+构建，默认层依赖清单见 §19.6。**这个卖点对 `--no-default-features` 构建成立。** 带 SLM 的发行版需要模型后端：llama.cpp 是 C++ 动态库，MLX 是 Apple 框架，二者都会引入平台绑定。所以发行形态分三类：
 
 | 形态 | 内容 | 单二进制 | 适用 |
 |---|---|---|---|
-| 纯 L0 版 | 工具执行 + 机械治理 | 是 | 第一期 macOS；不需要本地模型的部署 |
+| 纯 L0 版 | 工具执行 + 机械治理（`--no-default-features`） | 是 | 第一期 macOS；不需要本地模型的部署 |
+| 默认版 | 纯 L0 + 本地 OCR（rusto-rs，纯 Rust） | 是 | 需要图片理解；默认构建即此形态 |
 | 带 SLM 版 | 主程序 + 模型后端 + 模型文件 | 否（两件套） | 需要理解与压缩的部署 |
 
 评估 Rust 原生推理（candle）作为第三条路径，若成熟可恢复单二进制。
@@ -1210,10 +1251,11 @@ cargo build --release    # 产出一个可执行文件，无运行时依赖
 | 能力 | 形态 | 隔离方式 | 为什么不做进默认层 |
 |---|---|---|---|
 | 本地模型推理（embedded） | llama.cpp / MLX 的 Rust 绑定或动态库 | Cargo feature `slm-embedded`（待实现） | C++ / Apple 框架绑定破坏单二进制，native 崩溃会带走整个进程（§18.1） |
-| 外部模型协议客户端（openai / anthropic / responses / systemone / rerank / embedding） | HTTP 客户端库 `reqwest`（Cargo feature `external-protocols`） | 默认关闭；配置外部 `source`（openai / anthropic / responses / systemone / rerank / embedding / auto）时启用 | 默认层不引入 HTTP 客户端；纯本地路径不需要（§18.1） |
+| 外部模型协议客户端（openai / anthropic / responses / systemone / rerank / embedding） | HTTP 客户端库 `reqwest`（Cargo feature `external-protocols`） | **默认开启**（2026-12-03 起，与完整版构建一致）；`--no-default-features` 可关 | 默认层不引入 HTTP 客户端；但默认构建既已含视觉槽位，HTTP 模型槽位（vision/summarize/rerank 等）若缺此 feature 会全部 unavailable（实测踩坑），故并入默认 |
 | WebP 编码 | ffmpeg / cwebp 子进程 | 运行时检测命令是否存在（§10.2b） | 为约 3.5% 的体积收益引入 C 依赖不值得（§10.2b 的三条判据） |
 | fetch provider | 外部子进程（dsh-web-fetch / pi / opencli / moli / command） | `fetch.provider` 配置，默认 `none` | 取数能力由客户端生态提供，不内建网络栈 |
-| 视觉 / OCR 原生推理 | candle（纯 Rust 推理框架）/ ort（ONNX Runtime 绑定） | Cargo feature `vision-native`（待实现，默认关闭） | 模型后端默认不进默认构建（§19.3 单二进制）；ort 带 C/C++ 动态库且 2.0 仍 RC，稳定性未定（§4.0a 视觉约束⑥） |
+| 视觉 / OCR 原生推理 | `rusto-rs`（纯 Rust OCR 引擎，PaddleOCR PP-OCRv6 权重）/ candle / ort | Cargo feature `vision-native`（**默认开启**，`--no-default-features` 可关） | rusto-rs 走纯 Rust `rusto-nn`、不引 C++/Python，保住单二进制（§19.3），实测优于本机 Python 栈且 bus factor 1（E.8）；ort 带 C/C++ 动态库且 2.0 仍 RC，稳定性未定（§4.0a 视觉约束⑥） |
+| 表格 / 文档结构 | `toolgate-table` worker（PP-StructureV3：oar-ocr + ONNX Runtime） | **独立二进制、按需 spawn**（子进程 worker）；daemon 侧 `vision-native-table` feature 控制代理（**默认开启**） | 主 daemon 不含 oar-ocr/ORT，默认构建仍单二进制（§19.3）；ORT 的 native 崩溃只死 worker、daemon 存活降级（§18.1）；worker 缺失时自动下载一次、仍不可用则降级纯 OCR（§3.8）；worker crate 排除出 workspace（根 Cargo.toml `exclude`） |
 
 **禁止层**：agent 框架（ADR 0001）、数据库 / ORM、Web 框架、模板引擎、
 GC 运行时、日志聚合客户端。它们会把「本地常驻小工具」变成「需要运维的服务」，
@@ -1225,12 +1267,15 @@ GC 运行时、日志聚合客户端。它们会把「本地常驻小工具」�
 §18.5 的 tokio 运行时，且不引入 OpenSSL 之类的系统级 C 依赖——纯 L0 版仍是
 单二进制（§19.3）。默认关闭该 feature 时，`reqwest` 完全不进默认构建。
 
-**可选层原生推理选型（视觉 / OCR）**：两个候选，默认关闭、不影响纯 L0 版（§19.3）。
+**可选层原生推理选型（视觉 / OCR）**：默认开启（`--no-default-features` 可关），不影响纯 L0 版（§19.3）。
 
-- `candle-core` **0.11.1**（2026-11-14 查询 crates.io）：纯 Rust、默认 CPU 后端不引 C/C++ 绑定，能保住单二进制（§19.3），首选；但对 ONNX 格式支持有限，更适合 Transformer / safetensors 类模型。
+- `rusto-rs` **0.4.1**（2026-12-02 实测）：纯 Rust OCR 引擎（`rusto-nn` 运行时 + PaddleOCR PP-OCRv6 权重），默认模型 `ppocrv6-tiny` 约 7 MB、Apache-2.0。不引 C++/Python，保住单二进制（§19.3），**首选**。实测（本机 macOS arm64，10 张用例 + 12000px 长图，E.8）：平均 CER 0.015（本机 Python 栈 0.011）、速度快约 2 倍、12000px 长图一次过而本机栈 fast 档直接失败。代价是 bus factor 1（近 45 天 152/156 提交来自单人），按选型判据不进关键路径——只作可选层引擎，编排与降级由 toolgate 自持。
+- `candle-core` **0.11.1**（2026-11-14 查询 crates.io）：纯 Rust、默认 CPU 后端不引 C/C++ 绑定，能保住单二进制（§19.3）；但对 ONNX 格式支持有限，更适合 Transformer / safetensors 类模型。
 - `ort` **2.0.0-rc.15**（2026-11-14 查询 crates.io）：ONNX Runtime 的 Rust 绑定，能直接跑 RapidOCR 这类 ONNX 模型；但 `ort-sys` 会引入 C/C++ 动态库（破坏单二进制），且当前最新仍是 2.0 RC、稳定性未定，只能进可选层并标注风险。
 
-二者均按 §19.6 的版本纪律取注册表最新版、`cargo update` 单独提交；这是「参考本机 `~/.ocr-tool`」（§4.0a 视觉约束⑥）的 Rust 原生落点。
+三者均按 §19.6 的版本纪律取注册表最新版、`cargo update` 单独提交；这是「参考本机 `~/.ocr-tool`」（§4.0a 视觉约束⑥）的 Rust 原生落点。**引擎只负责检测 / 识别；长图切块、低置信复核、多引擎降级与 `notices` 映射仍由 toolgate 编排层实现**（§4.0a ②③④⑤）。
+
+**表格 / 文档结构走独立 worker（子进程）**：PP-StructureV3（oar-ocr，ONNX Runtime）不进主 daemon，而是编成独立二进制 `toolgate-table`，由 daemon 按需 spawn、经 stdin/stdout JSON 调用。三层理由：① 主二进制保住单二进制（§19.3）；② ORT 的 native 崩溃只死 worker，daemon 降级（§18.1）；③ 是否启用由**运行时**决定（配置 / worker 是否存在），不是编译期写死。协议与降级：daemon 首次遇到「像表格的文本」才 spawn，worker 缺失则尝试下载一次（`TOOLGATE_TABLE_WORKER_URL` 可覆盖），仍不可用则保留纯 OCR 文本并如实告知（§4.0a ⑤）。
 
 **默认构建不含 HTTP 客户端时的行为**：配置了外部 `source`（`openai` /
 `anthropic` / `responses` / `systemone` / `rerank` / `embedding`）的槽位**按 §3.8 降级并告警**，归类为
@@ -1241,8 +1286,9 @@ GC 运行时、日志聚合客户端。它们会把「本地常驻小工具」�
 **审计**：发布前跑 `cargo tree --duplicates` 与附件 E.8 对账；默认层出现新的
 直接依赖而本表未登记，视为架构变更而不是实现细节。
 
-**仓库 MSRV**：以 workspace `Cargo.toml` 的 `rust-version` 声明为准（当前 1.89，
-为默认层依赖实际需要的下限，不抬到本机工具链版本）。抬 MSRV 会改变依赖可解析的
+**仓库 MSRV**：以 workspace `Cargo.toml` 的 `rust-version` 声明为准（当前 **1.99**）。
+2026-12-02 由 1.89 抬到 1.99，理由是引入可选层引擎 `rusto-rs` 0.4.1 需要更新的
+工具链（本机验证环境 1.99.1，实测 `cargo check` 通过，E.8）。抬 MSRV 会改变依赖可解析的
 版本范围（cargo 的 MSRV 感知解析会据此选版本），属架构层取舍，改动单独提交，
 不与功能改动混在一起（§19.6 的「`cargo update` 单独提交」）。
 

@@ -640,9 +640,12 @@ pub fn metadata_text(
         Some((w, h)) => format!(" · {w}x{h}"),
         None => String::new(),
     };
+    // 按不可用原因给**对应的**说明与可行动路径——统一说「槽位未配置」会误导宿主：
+    // 已配置但不支持该 task 时，那颗「配置后重试」并不成立（§1.4.5 可行动下一步）。
+    let (hint, options) = describe_vision_gap(notices);
     crate::locale::tf(
         lang,
-        "{notices}\n[图片文件] {file_name} · {mime}{dims} · {size}\n路径：{path}\n\n无法提供图片内容：vision 槽位未配置，上游模型也不接受图片输入。\n可选路径：\n- 若你能通过其他方式查看该文件，用上面的路径\n- 配置 vision 槽位后重试\n- 若只需要文件名与尺寸，以上信息已足够",
+        "{notices}\n[图片文件] {file_name} · {mime}{dims} · {size}\n路径：{path}\n\n无法提供图片内容：{reason_hint}。\n可选路径：\n{options}",
         &[
             ("notices", render_notices(notices)),
             ("file_name", file_name.to_owned()),
@@ -650,14 +653,69 @@ pub fn metadata_text(
             ("dims", dims),
             ("size", format_size(size as usize)),
             ("path", path.to_owned()),
+            ("reason_hint", hint),
+            ("options", options),
         ],
     )
+}
+
+/// 按不可用原因给出对应的说明与可行动路径（元信息档）。
+///
+/// 统一说「槽位未配置」会误导：已配置但模型不支持该 task 时，「配置后重试」并不成立。
+fn describe_vision_gap(notices: &[crate::notice::Notice]) -> (String, String) {
+    use crate::capability::SlotBlocker;
+    use crate::notice::Notice;
+    let reason = notices
+        .iter()
+        .rev()
+        .find_map(|n| match n {
+            Notice::SlotUnavailable { slot, reason, .. } if slot == "vision" => Some(*reason),
+            _ => None,
+        })
+        .flatten();
+    // 读者区分：这段进模型上下文，只写**模型能做的事**。「改配置 / 换模型 / 启用委派」
+    // 属运维动作，放在 `/capabilities` 的 nextSteps 给插件设置页读，不塞给模型。
+    let hint = match reason {
+        Some(SlotBlocker::TaskNotSupported) => "当前视觉模型不支持本次需要的任务",
+        Some(SlotBlocker::ApiKeyMissing) => "视觉模型缺少凭据，未产出结果",
+        Some(SlotBlocker::Disabled) => "视觉模型连续失败已被停用",
+        Some(SlotBlocker::Unbound) | Some(SlotBlocker::NoClient) => "未配置可用的视觉能力",
+        _ => "视觉调用未成功（模型不可用或返回形状不符）",
+    };
+    let options = "- 若你能直接查看该文件，用上面的路径\n\
+                   - 否则如实说明无法读取图片内容，不要猜测\n\
+                   - 若只需要文件名与尺寸，以上信息已足够";
+    (hint.to_owned(), options.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::understanding::{MAX_PARALLEL, MAX_STEPS, schedule, validate_chain};
+
+    /// task 不支持时不能提示「配置后重试」——宿主照做也解决不了，会白白折腾。
+    #[test]
+    fn metadata_text_explains_task_not_supported() {
+        let notices = vec![crate::notice::Notice::SlotUnavailable {
+            slot: "vision".to_owned(),
+            fallback: SlotFallback::Metadata,
+            reason: Some(crate::capability::SlotBlocker::TaskNotSupported),
+        }];
+        let text = metadata_text(
+            crate::locale::Language::Zh,
+            &notices,
+            "photo.png",
+            "image/png",
+            1024,
+            Some((640, 480)),
+            "<workspace>/photo.png",
+        );
+        assert!(text.contains("不支持本次需要的任务"), "{text}");
+        // 运维措辞（换模型 / 改 vision_tasks / 配置槽位）不应进模型上下文。
+        assert!(!text.contains("vision_tasks"), "{text}");
+        assert!(!text.contains("配置 vision 槽位后重试"), "{text}");
+        assert!(text.contains("若你能直接查看该文件"), "{text}");
+    }
 
     #[test]
     fn need_pixels_three_bands() {
@@ -1184,7 +1242,12 @@ mod tests {
 
     #[test]
     fn metadata_text_is_actionable() {
-        let notices = vec![slot_unavailable("vision", SlotFallback::Metadata)];
+        // 未配置/构建缺客户端 → 提示配置。
+        let notices = vec![crate::notice::Notice::SlotUnavailable {
+            slot: "vision".to_owned(),
+            fallback: SlotFallback::Metadata,
+            reason: Some(crate::capability::SlotBlocker::Unbound),
+        }];
         let text = metadata_text(
             crate::locale::Language::Zh,
             &notices,
@@ -1198,7 +1261,8 @@ mod tests {
         assert!(text.contains("[图片文件] screenshot.png"));
         assert!(text.contains("1920x1080"));
         assert!(text.contains("<workspace>/screenshot.png"));
-        assert!(text.contains("配置 vision 槽位后重试"));
+        // 模型视角：只给模型能执行的动作。
+        assert!(text.contains("若你能直接查看该文件"), "{text}");
         assert!(!text.contains("/Users/"));
     }
 }

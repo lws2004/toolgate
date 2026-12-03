@@ -11,6 +11,11 @@ name = "toolgate"
 path = "src/main.rs"
 
 [features]
+# 默认构建完整版：带本地 OCR / 表格代理（用户要求「每次同步构建完整版」）。
+# 纯 L0 版：`cargo build --release --no-default-features`。
+default = ["vision-native", "vision-native-table", "external-protocols"]
+vision-native = ["toolgate-daemon/vision-native"]
+vision-native-table = ["toolgate-daemon/vision-native-table"]
 # 外部协议客户端属可选层（§19.6）：默认构建不含 HTTP 客户端。
 external-protocols = [
     "toolgate-core/external-protocols",
@@ -19,7 +24,9 @@ external-protocols = [
 
 [dependencies]
 toolgate-core = { path = "../toolgate-core" }
-toolgate-daemon = { path = "../toolgate-daemon" }
+# default-features = false：是否带视觉由本 crate 的 default 显式控制，
+# 这样 `--no-default-features` 能真正回到纯 L0 版（§19.3）。
+toolgate-daemon = { path = "../toolgate-daemon", default-features = false }
 toolgate-mcp = { path = "../toolgate-mcp" }
 serde_json.workspace = true
 tokio.workspace = true

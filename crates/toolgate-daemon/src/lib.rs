@@ -322,10 +322,28 @@ fn route(method: &str, path: &str, body: &[u8], ctx: &ServerCtx) -> (u16, serde_
     if method == "GET" && path == "/capabilities" {
         return (200, capabilities_snapshot(ctx));
     }
+    if method == "POST" && path == "/capabilities/verify" {
+        let req = serde_json::from_slice::<VerifyRequest>(body)
+            .unwrap_or(VerifyRequest { slots: Vec::new() });
+        let slots = parse_verify_slots(&req.slots);
+        let results = match ctx.local_backend.as_deref() {
+            Some(backend) => backend.verify(&slots),
+            None => slots
+                .iter()
+                .map(|slot| serde_json::json!({
+                    "slot": slot.as_str(),
+                    "outcome": "skipped",
+                    "state": "declared",
+                    "reason": "未配置本地槽位客户端，无法执行验证",
+                }))
+                .collect(),
+        };
+        return (200, serde_json::json!({ "ok": true, "results": results }));
+    }
     if method != "POST" {
         return (
             405,
-            serde_json::json!({ "error": { "code": "METHOD_NOT_ALLOWED", "message": "仅支持 POST /govern、POST /pre 与 GET /stats、GET /capabilities" } }),
+            serde_json::json!({ "error": { "code": "METHOD_NOT_ALLOWED", "message": "仅支持 POST /govern、POST /pre、POST /capabilities/verify 与 GET /stats、GET /capabilities" } }),
         );
     }
     match path {
@@ -386,6 +404,22 @@ fn partition_capabilities(details: Vec<serde_json::Value>) -> serde_json::Value 
         "available": available,
         "missing": missing,
     })
+}
+
+/// §18.7 显式验证请求：slots 省略 / 空 = 六个已绑定槽位全验。
+#[derive(serde::Deserialize)]
+struct VerifyRequest {
+    #[serde(default)]
+    slots: Vec<String>,
+}
+
+/// 把 slots 字符串映射为 SlotKind；未知名字忽略（返回里不出现），不报错。
+fn parse_verify_slots(names: &[String]) -> Vec<SlotKind> {
+    SlotKind::ALL
+        .iter()
+        .filter(|slot| names.is_empty() || names.iter().any(|n| n == slot.as_str()))
+        .copied()
+        .collect()
 }
 
 /// §18.7：只读能力诊断。无本地槽位客户端时六槽位全 missing，

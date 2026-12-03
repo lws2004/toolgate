@@ -247,15 +247,38 @@ embedding（长文送模型输入的近重复合并）与 rerank（列表重排�
 消费点（search 重排、decide / summarize 输入合并）随六工具形态归档（§5 历史归档），不再
 作为主路径。
 
+**六个槽位在主治理链都有消费点（2026-12-03）**：classify（第三级形状判定）、embedding
+（长文输入去重）、rerank（列表重排）、summarize（长文采样摘要）、decide（错误归因，
+命名问题 → 概率 → reason / nextSteps）、vision（图片 OCR / 描述）。后两者按 §3.8 顺序
+与反向委派互为降级档，谁先由 `policy.slmPrefer` 决定：decide 的本地档只在保真窗口内
+调用，委派档沿用 `task=classify` 的三段 JSON；vision 的本地档只在请求显式携带
+`dataBase64` 时可用（daemon 不自行取字节），无字节的附件只能委派。任一档不可用即
+继续下一档，都不可用走 L0 机械三段 / 元信息档，不阻断治理（§4.0a）。
+
+**vision 的 task 级能力声明（2026-12-03）**：vision 槽位**不按模型拆**（§3.1 槽位按答案形状
+分，OCR 与 describe 的输出都是文本，形状相同）。能力差异用模型的 `vision_tasks` 声明表达：
+`{type: noul|choice|score, ...}` 之外，模型可写 `vision_tasks: [ocr]` 等子集；**声明了却不含
+请求的 task 时明确拒绝**（`ClientUnavailable`，reason 指出「模型 X 的 vision_tasks 未声明
+describe（只声明了 ocr）」），不静默返回空让上层误判。未声明视为「未承诺」，按 §3.11 首次
+使用校验 + 失败降级处理。`GET /capabilities` 对 vision 槽位回传 `visionTasks`，供插件展示。
+
+**task 不匹配时的降级（两条路径都如实）**：① `read` 工具在 `plan_image` 之后按**实际会用**
+的 task 校验（缺省 task 是 describe，所以按 `plan.task.unwrap_or(Describe)` 判），不匹配就
+直接退「原图（上游收图）/ 元信息档」并给 `task_not_supported`——**不发起必然失败的请求，
+也不把原因误报成 `call_failed`**；② govern 的 vision 路径本就**不调 describe**（稀疏/无文字
+时返回 None 交给反向委派），所以纯 OCR 模型不会被误用去描述。纯 OCR 模型（如
+`paddleocr-vl`）配 `vision_tasks: [ocr]` 后：表格 → VLM OCR 可用；照片/图表描述 → 明确降级
+（`task_not_supported`）或由宿主会话模型做。
+
 #### 逐个槽位缺失的影响
 
 | 缺失 | 失去什么 | 降级行为 | 还能用吗 |
 |---|---|---|---|
 | classify | 类型与敏感度判定、输出敏感度标注 | 类型/敏感度按扩展名与魔数机械判定；输出标注由正则与 classify 取高（正则保底）；脱敏仍走正则 | 是 |
 | rerank | 候选重排 | 列表重排：按请求 `query`（缺省用固定通用意图串）排序；候选未超 `max_lines`、总量 ≤32 KiB 且无 query 时原样返回不重排；rerank 不可用或候选超上限时按命中顺序头尾截断兜底，**不降级到 embedding**，并告知 `SLOT_UNAVAILABLE`（遍历顺序稳定） | 是 |
-| decide | 所有判定 | 全部走原始路径：不判错、不判类型、不判 need_pixels | 是 |
+| decide | 错误归因判定（本地档） | 错误三段走机械归因（扩展名 / 魔数 / 正则 + 固定模板）；委派可用时仍可经 `task=classify` 得三段 | 是 |
 | summarize | 摘要与结构化 | 给截断后的原文 + 落盘指针 | 是 |
-| vision | 图片理解 | 压缩后返回原图（上游支持视觉时）；否则返回文件元信息 + 路径，让模型自己决定 | 是 |
+| vision | 图片理解（本地档需请求携带 dataBase64） | 委派可用时由宿主持原图做 OCR / 描述；无委派、无字节则保留原图 + 元信息（`SLOT_UNAVAILABLE`），让模型自己决定 | 是 |
 | embedding | 模型输入语义去重（单次调用内） | 长文先做精确行去重（无模型成本），再在 ≤800 行 / ≤32 KiB 窗口内按 ≤32 分批做余弦聚类；语义聚类不可用或超窗口时保留精确去重结果，L0 兜底返回原文 | 是 |
 
 #### 全部缺失时的形态
@@ -569,12 +592,19 @@ declared（配置声明）
   → verified（首次校验通过）
   → degraded（单次失败，按 §7.3 降级）
   → disabled（连续 N 次失败，默认 3；或形状完全不符）
-改配置（移除 serves / 换模型 / 换 adapter）并重启后恢复。
+     ├─ transient 禁用：冷却（slm.recovery_cooldown_secs，默认 60s）到期 → recovering（半开）
+     │    → 下一次真实调用放行一次：成功 → verified（计数清零）；失败 → 回 disabled 重置冷却
+     └─ shape mismatch 禁用：硬禁用，不自动恢复
+              → 改配置（移除 serves / 换模型 / 换 adapter）并重启恢复；
+                或显式验证（§18.7 POST /capabilities/verify）强制重试一次
 ```
 
 - 状态是进程内可丢弃缓存（§22.5），不持久化；重启重新校验；
-- `toolgate list` 显示每个槽位的状态（verified / degraded / disabled + 原因 + 失败计数）；
-- disabled 后不再尝试，避免每次都花一次失败调用。
+- `toolgate list` 显示每个槽位的状态（verified / degraded / disabled / recovering + 原因 + 失败计数 + 冷却剩余）；
+- disabled 后**冷却期内**不再尝试，避免每次都花一次失败调用；冷却到期后可放行一次探测（半开），避免网络抖动恢复后永久禁用（§3.11「只在必须时探测」）；
+- **recovering 不是对外 `slmStatus` 的新值**（§7.3 封闭四态不变）：它映射到 `degraded`，细粒度状态只在 `toolgate list` 与 `GET /capabilities`（§18.7）暴露。
+
+**两条禁用路径的恢复差异（决策）**：`Transient`（连接失败 / 超时 / 5xx）是暂时故障，自动冷却半开；`ShapeMismatch`（输出不符契约）是能力问题，自动重试只会反复失败，故保持硬禁用，只能改配置重启或显式验证。这与 §3.11「不做静默转换」同源：不把能力问题伪装成暂时故障。
 
 #### 与配置错误的分界
 

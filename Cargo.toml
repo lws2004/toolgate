@@ -1,11 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# 表格 worker 属可选层产物（§19.6）：默认构建不含 oar-ocr / ORT，故排除出 workspace，
+# 单独构建：`cargo build -p toolgate-table-worker` 或进入其目录构建。
+exclude = ["crates/toolgate-table-worker"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/lws2004/toolgate"
 description = "Local tool execution gateway for cloud-hosted coding agents"

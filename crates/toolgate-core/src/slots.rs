@@ -403,6 +403,18 @@ pub enum VisionTask {
     Classify,
 }
 
+impl VisionTask {
+    /// 稳定拼写，与配置里的 `vision_tasks` 取值一致。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Describe => "describe",
+            Self::Ocr => "ocr",
+            Self::Ground => "ground",
+            Self::Classify => "classify",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionInput {

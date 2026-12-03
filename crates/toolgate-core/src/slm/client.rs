@@ -95,6 +95,19 @@ pub struct VisionOutcome {
     pub latency_ms: u64,
 }
 
+/// 显式验证结果（§18.7 POST /capabilities/verify）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyOutcome {
+    /// 验证槽位。
+    pub slot: SlotKind,
+    /// verified=调用成功 / failed=调用失败 / skipped=样本不足（如 vision 无字节）。
+    pub outcome: &'static str,
+    /// 验证后的内部状态。
+    pub state: &'static str,
+    /// 失败或跳过时的可行动原因。
+    pub reason: Option<String>,
+}
+
 /// 槽位调用失败。
 #[derive(Debug, thiserror::Error)]
 pub enum SlotCallError {
@@ -230,10 +243,45 @@ impl SlotClient {
         {
             return Some(blocker);
         }
+        // 资源失败（§18.9 第四层）：api_key_env 指向的环境变量未设置。不拒绝启动，
+        // 只把该槽位标为不可用并告警（此前是配置硬错误，会把整个 daemon 挡在门外）。
+        if self.api_key_missing(slot) {
+            return Some(SlotBlocker::ApiKeyMissing);
+        }
         if self.slot_health(slot).state == crate::slot_state::SlotState::Disabled {
             return Some(SlotBlocker::Disabled);
         }
         None
+    }
+
+    /// vision 槽位绑定模型声明的 `vision_tasks`（None = 未声明）。
+    /// 供 `/capabilities` 展示「该模型实际能服务哪些 task」（§3.11）。
+    pub fn declared_vision_tasks(&self) -> Option<Vec<String>> {
+        let binding = self.cfg.bindings.iter().find(|b| b.slot == SlotKind::Vision)?;
+        let model_id = binding.model_id.as_ref()?;
+        self.cfg
+            .models
+            .iter()
+            .find(|m| &m.id == model_id)
+            .and_then(|m| m.config.vision_tasks.clone())
+    }
+
+    /// 该槽位绑定模型的 `api_key_env` 是否未设置。
+    fn api_key_missing(&self, slot: SlotKind) -> bool {
+        let Some(binding) = self.cfg.bindings.iter().find(|b| b.slot == slot) else {
+            return false;
+        };
+        let Some(model_id) = binding.model_id.as_ref() else {
+            return false;
+        };
+        let Some(entry) = self.cfg.models.iter().find(|m| &m.id == model_id) else {
+            return false;
+        };
+        entry
+            .config
+            .api_key_env
+            .as_ref()
+            .is_some_and(|var| std::env::var(var).is_err())
     }
 
     /// 某槽位的健康状态（§3.11）；未绑定的槽位是 declared。
@@ -319,10 +367,10 @@ impl SlotClient {
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
         // 连续失败达上限后不再尝试（§3.11）。
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -339,8 +387,14 @@ impl SlotClient {
             };
             match adapter {
                 Adapter::Native => {
-                    self.decide_over_http(http, input, &base_url, api_key_env.as_deref())
-                        .await
+                    self.decide_over_http(
+                        http,
+                        input,
+                        &base_url,
+                        api_key_env.as_deref(),
+                        Some(model_name.as_str()),
+                    )
+                    .await
                 }
                 Adapter::Json => {
                     self.decide_json_over_http(
@@ -410,10 +464,10 @@ impl SlotClient {
             .unwrap_or(model_id);
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -429,8 +483,14 @@ impl SlotClient {
                 }
             };
             if matches!(source, ModelSource::SystemOne) {
-                self.classify_over_systemone(http, input, &base_url, api_key_env.as_deref())
-                    .await
+                self.classify_over_systemone(
+                    http,
+                    input,
+                    &base_url,
+                    api_key_env.as_deref(),
+                    Some(model_name.as_str()),
+                )
+                .await
             } else {
                 self.classify_over_http(http, input, &base_url, &model_name, api_key_env.as_deref())
                     .await
@@ -535,9 +595,10 @@ impl SlotClient {
         input: &ClassifyInput,
         base_url: &str,
         api_key_env: Option<&str>,
+        model_name: Option<&str>,
     ) -> Result<ClassifyOutcome, SlotCallError> {
         let slot = SlotKind::Classify;
-        let request = match systemone::build_classify_request(input) {
+        let request = match systemone::build_classify_request(input, model_name) {
             Ok(request) => request,
             Err(violation) => {
                 let reason = format!("请求构造失败（输入形态问题）：{}", violation.fact);
@@ -546,6 +607,9 @@ impl SlotClient {
         };
         let url = systemone::endpoint(base_url);
         let mut builder = http.post(&url).json(&request);
+        if request.assets.is_some() {
+            builder = builder.header("TypeSafe-Danger-Zone-Images", "true");
+        }
         if let Some(env_name) = api_key_env
             && let Ok(value) = std::env::var(env_name)
         {
@@ -642,10 +706,10 @@ impl SlotClient {
             .unwrap_or(model_id);
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -798,10 +862,10 @@ impl SlotClient {
             .unwrap_or(model_id);
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -1004,10 +1068,10 @@ impl SlotClient {
             .unwrap_or(model_id);
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -1139,6 +1203,25 @@ impl SlotClient {
             });
         }
         let model = self.cfg.models.iter().find(|m| m.id == model_id);
+        // §3.11 能力声明：模型可用 vision_tasks 声明支持的 task。声明了却不含当前 task
+        // 就明确拒绝——纯 OCR 模型被叫 describe 时不该静默返回空、让上层以为只是没识别出来。
+        // 未声明视为「未承诺」（首次使用校验 + 失败降级），不在这里拦。
+        if let Some(tasks) = model.and_then(|m| m.config.vision_tasks.as_ref())
+            && !tasks.iter().any(|t| t == input.task.as_str())
+        {
+            return Err(SlotCallError::ClientUnavailable {
+                slot,
+                reason: format!(
+                    "模型 {model_id} 的 vision_tasks 未声明 {}（只声明了 {}）",
+                    input.task.as_str(),
+                    if tasks.is_empty() {
+                        "无".to_owned()
+                    } else {
+                        tasks.join(" / ")
+                    }
+                ),
+            });
+        }
         let base_url = model
             .and_then(|m| m.config.base_url.clone())
             .or_else(|| self.cfg.slm.http.as_ref().and_then(|h| h.base_url.clone()));
@@ -1156,10 +1239,10 @@ impl SlotClient {
             .unwrap_or(model_id);
         let api_key_env = model.and_then(|m| m.config.api_key_env.clone());
 
-        if !self.health.lock().expect("健康状态锁中毒").is_usable(slot) {
+        if !self.admit(slot) {
             return Err(SlotCallError::ClientUnavailable {
                 slot,
-                reason: "槽位已因连续失败被禁用，改配置并重启后恢复".to_owned(),
+                reason: "槽位已因连续失败被禁用（冷却期内或能力不符），冷却到期自动探测、显式验证或改配置重启后恢复".to_owned(),
             });
         }
 
@@ -1277,11 +1360,12 @@ impl SlotClient {
         input: &DecideInput,
         base_url: &str,
         api_key_env: Option<&str>,
+        model_name: Option<&str>,
     ) -> Result<DecideOutcome, SlotCallError> {
         let slot = SlotKind::Decide;
 
         // 请求构造失败是「我们的请求不合法」，不是模型不可用：不计入槽位失败，健康状态不变。
-        let request = match systemone::build_request(input) {
+        let request = match systemone::build_request(input, model_name) {
             Ok(request) => request,
             Err(violation) => {
                 let reason = format!("请求构造失败（输入形态问题）：{}", violation.fact);
@@ -1291,6 +1375,10 @@ impl SlotClient {
 
         let url = systemone::endpoint(base_url);
         let mut builder = http.post(&url).json(&request);
+        // 官方规范：带 assets 时必须声明 TypeSafe-Danger-Zone-Images。
+        if request.assets.is_some() {
+            builder = builder.header("TypeSafe-Danger-Zone-Images", "true");
+        }
         // 密钥只从环境读，不落配置、不进日志（§18.1）。
         if let Some(env_name) = api_key_env
             && let Ok(value) = std::env::var(env_name)
@@ -1442,12 +1530,131 @@ impl SlotClient {
         health.on_success(slot);
     }
 
-    /// 记一次失败：形状不符直接禁用，其余按连续失败计数（§3.11）。
+    /// 记一次失败：形状不符直接硬禁用，其余按连续失败计数 + 冷却（§3.11）。
     #[cfg(feature = "external-protocols")]
     fn record_failure(&self, slot: SlotKind, reason: String, kind: FailureKind) {
         let mut health = self.health.lock().expect("健康状态锁中毒");
-        health.on_failure(slot, reason, kind);
+        health.on_failure(slot, reason, kind, now_ms());
     }
+
+    /// 调用准入（§3.11）：冷却到期把 transient 禁用推进到 recovering 并放行一次；
+    /// 冷却期内 disabled 仍拒绝，调用方按 ClientUnavailable 降级。
+    /// 公开供 daemon 后端入口先短路：禁用槽位不必 spawn 线程再快速失败（高效，§22.5）。
+    /// 幂等：入口与各调用方法内部都调，recovering 只推进一次。
+    pub fn admit(&self, slot: SlotKind) -> bool {
+        let mut health = self.health.lock().expect("健康状态锁中毒");
+        health.maybe_recover(slot, now_ms());
+        health.is_usable(slot)
+    }
+
+    /// 显式验证（§18.7 POST /capabilities/verify）：绕过 disabled 强制放行一次。
+    /// 只由运维管理面调用，模型不能经 intent 触发（红线 6）。
+    pub fn force_for_verify(&self, slot: SlotKind) {
+        let mut health = self.health.lock().expect("健康状态锁中毒");
+        health.force_usable(slot);
+    }
+
+    /// 冷却剩余毫秒（§18.7 细粒度状态）；None = 非 transient 禁用。
+    pub fn cooldown_remaining_ms(&self, slot: SlotKind) -> Option<u64> {
+        self.health
+            .lock()
+            .expect("健康状态锁中毒")
+            .cooldown_remaining_ms(slot, now_ms())
+    }
+
+    /// 显式验证（§18.7）：用最小合法样本真实调用一次，绕过 disabled 准入。
+    /// 只由运维管理面调用；失败按 §3.11 写回状态，vision 无字节返回 skipped。
+    pub async fn verify_slot(&self, slot: SlotKind) -> VerifyOutcome {
+        if !self.is_bound(slot) {
+            return VerifyOutcome {
+                slot,
+                outcome: "skipped",
+                state: self.health.lock().expect("健康状态锁中毒").status(slot).state.as_str(),
+                reason: Some("槽位未绑定模型".to_owned()),
+            };
+        }
+        if slot == SlotKind::Vision {
+            return VerifyOutcome {
+                slot,
+                outcome: "skipped",
+                state: self.health.lock().expect("健康状态锁中毒").status(slot).state.as_str(),
+                reason: Some("vision 验证需要调用方携带 dataBase64 图片字节，daemon 不自行取字节（§4.0a ⑦）".to_owned()),
+            };
+        }
+        self.force_for_verify(slot);
+        let result = match slot {
+            SlotKind::Decide => self
+                .decide(&DecideInput {
+                    state: serde_json::json!("验证样本：一段正常短文本"),
+                    images: None,
+                    questions: vec!["这段文本是否正常".to_owned()],
+                })
+                .await
+                .map(|_| ()),
+            SlotKind::Classify => self
+                .classify(&ClassifyInput {
+                    text: "验证样本：一段正常短文本".to_owned(),
+                    labels: vec!["正常".to_owned(), "异常".to_owned()],
+                })
+                .await
+                .map(|_| ()),
+            SlotKind::Summarize => self
+                .summarize(&SummarizeInput {
+                    text: "验证样本：一段正常短文本，用于确认摘要槽位可用。".to_owned(),
+                    schema: None,
+                    max_tokens: Some(32),
+                })
+                .await
+                .map(|_| ()),
+            SlotKind::Rerank => self
+                .rerank(&RerankInput {
+                    query: "验证样本".to_owned(),
+                    documents: vec!["第一条候选".to_owned(), "第二条候选".to_owned()],
+                    top_n: None,
+                })
+                .await
+                .map(|_| ()),
+            SlotKind::Embedding => self
+                .embedding(&EmbeddingInput {
+                    texts: vec!["验证样本".to_owned()],
+                })
+                .await
+                .map(|_| ()),
+            SlotKind::Vision => unreachable!("vision 已在上面 skipped"),
+        };
+        let state = self
+            .health
+            .lock()
+            .expect("健康状态锁中毒")
+            .status(slot)
+            .state
+            .as_str();
+        match result {
+            Ok(()) => VerifyOutcome {
+                slot,
+                outcome: "verified",
+                state,
+                reason: None,
+            },
+            Err(err) => VerifyOutcome {
+                slot,
+                outcome: "failed",
+                state,
+                reason: Some(err.to_string()),
+            },
+        }
+    }
+}
+
+/// 单调时钟基准的毫秒读数（§3.11 冷却判定）；进程内同一基准，避免系统时间回拨。
+fn now_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// 多问题时取各问题概率的最小值作为本次结论（最不确定的那个决定结论，§7.2）。
@@ -1490,6 +1697,7 @@ fn systemone_config() -> ResolvedConfig {
                 api_key_env: None,
                 allow_remote: false,
                 serves: vec![SlotKind::Decide],
+                vision_tasks: None,
             },
         }],
         slots: BTreeMap::new(),
@@ -1503,6 +1711,7 @@ fn systemone_config() -> ResolvedConfig {
             mode: None,
             probe: None,
             disable_after_failures: None,
+            recovery_cooldown_secs: None,
             embedded: None,
             http: None,
         },
@@ -1522,6 +1731,47 @@ mod tests {
     use super::*;
     use crate::slots::DecideAnswer;
     use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// §18.7：未绑定槽位验证返回 skipped，不改状态。
+    #[tokio::test]
+    async fn verify_unbound_slot_is_skipped() {
+        let cfg = ResolvedConfig {
+            models: vec![],
+            slots: BTreeMap::new(),
+            paths: Default::default(),
+            limits: Default::default(),
+            spill: Default::default(),
+            snapshot: Default::default(),
+            logging: Default::default(),
+            isolation: Default::default(),
+            slm: crate::config::SlmConfig {
+                mode: None,
+                probe: None,
+                disable_after_failures: None,
+                recovery_cooldown_secs: None,
+                embedded: None,
+                http: None,
+            },
+            bindings: vec![],
+        };
+        let out = SlotClient::new(cfg).verify_slot(SlotKind::Decide).await;
+        assert_eq!(out.outcome, "skipped");
+        assert_eq!(out.state, "declared");
+        assert!(out.reason.is_some_and(|r| r.contains("未绑定")));
+    }
+
+    /// §18.7：vision 无字节返回 skipped，不构造假图（§4.0a ⑦）。
+    #[tokio::test]
+    async fn verify_vision_without_bytes_is_skipped() {
+        let cfg = systemone_config();
+        let mut cfg = cfg;
+        cfg.bindings[0].slot = SlotKind::Vision;
+        cfg.models[0].config.serves = vec![SlotKind::Vision];
+        let out = SlotClient::new(cfg).verify_slot(SlotKind::Vision).await;
+        assert_eq!(out.outcome, "skipped");
+        assert!(out.reason.as_ref().is_some_and(|r| r.contains("dataBase64")), "{out:?}");
+    }
 
     fn output(probabilities: &[(&str, f64)]) -> DecideOutput {
         DecideOutput {
@@ -1821,6 +2071,26 @@ mod tests {
     }
 
     /// §3.8：vision 槽位未绑定模型时返回 NotBound。
+    #[tokio::test]
+    async fn vision_task_not_declared_is_rejected_before_http() {
+        // §3.11：模型声明 vision_tasks 时，未声明的 task 在发请求前就拒绝——
+        // 纯 OCR 模型被叫 describe 不该静默返回空。
+        let mut cfg = vision_config("openai");
+        if let Some(m) = cfg.models.first_mut() {
+            m.config.vision_tasks = Some(vec!["ocr".to_owned()]);
+        }
+        let client = SlotClient::new(cfg);
+        let mut input = vision_input();
+        input.task = crate::slots::VisionTask::Describe;
+        match client.vision(&input).await {
+            Err(SlotCallError::ClientUnavailable { reason, .. }) => {
+                assert!(reason.contains("vision_tasks"), "reason={reason}");
+                assert!(reason.contains("describe") && reason.contains("ocr"));
+            }
+            other => panic!("应被拒绝，实际：{other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn vision_without_binding_reports_not_bound() {
         let cfg = crate::config::parse_config("", "test.yaml").unwrap();

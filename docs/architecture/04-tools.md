@@ -24,6 +24,14 @@
 压缩（保留首尾 + 关键行，标注省略行数），不请求模型；fact / reason / nextSteps 三段
 只放 `structuredContent.error` 供程序读取，不改写正文。
 
+**错误归因的两个槽位档（§3.8 顺序）**：保真窗口内可用本地 decide 或反向委派做归因，
+谁先由 `policy.slmPrefer` 决定（缺省 delegate 宿主优先）。本地 decide 走命名问题
+`input_error` / `environment_error` / `transient_error` → 概率，取最高且 ≥0.6 的类目
+决定 reason 与下一步（§7.2 门控下界）；概率全低于阈值或形状不符即视为不可用，
+按 §3.8 继续下一档。委派档沿用 `task=classify` 的三段 JSON 契约（§18.7 的 task 枚举
+不变），宿主返回形状不符同样继续降级。两档都无则用机械三段（§1.4.4），正文始终保真，
+来源只写 `meta.slmStatus`（decide=local / classify=delegated），不追加告知淹没错误事实。
+
 **等待上限由调用方给定**：toolgate 内部不按耗时做治理路由，也不设端到端时间预算；
 一次工具结果的等待上限由调用方超时决定（§18.7、ADR 0011）。本节保留的行数 /
 字节边界是**输入规模判据**，用于防住无界输入，不是延迟预算；延迟数据只进观测（§15.6）。
@@ -75,14 +83,49 @@ decide 按内容判。classify 的判定须与体量自洽，否则退回确定�
 ③ **低置信 / 易混短文本强制第二引擎复核**：短文本含「数字夹字母」「全大写缩写」等易被图标污染的 token 时，即使快引擎置信度高也升专用 OCR 引擎复核，避免「自信读错」。
 ④ **多引擎降级链**：本地快引擎 → 专用 OCR → 语义模型（描述 / 兜底）→ 会话模型；上一档不可用或形状不符按 §3.8 / §3.11 降级并告警，不整体失败（OCR 无字时自动转描述档）。
 ⑤ **输出如实映射**：每行 bbox、低置信、交叉复核失败、降级原因都进 `notices` / `structuredContent`，不得把「未复核 / 降级」结果当高置信返回（§4.6「不假装成功」）。
-⑥ **实现一律 Rust 原生，不引跨语言运行时**：OCR / 描述档的引擎与图像算法用 Rust crate 原生实现——图像解码 / 切块用 `image`（§19.6 默认层），原生推理倾向 candle（§19.3 评估中）；VLM 经既有 HTTP 协议（`openai` / `anthropic` / `responses`）调用。**不得以 Python / Node 子进程或解释器承载**（§1.5 禁止层已含 GC 运行时，§19.3 单二进制）。本机 `~/.ocr-tool` 的 Python 实现仅作设计参考与算法来源，不进入运行依赖。
+⑥ **实现一律 Rust 原生，不引跨语言运行时**：OCR / 描述档的引擎与图像算法用 Rust crate 原生实现——图像解码 / 切块用 `image`（§19.6 默认层），OCR 引擎首选 `rusto-rs`（纯 Rust，可选层 `vision-native`，§19.6 / E.8），推理框架候选 candle / ort；VLM 经既有 HTTP 协议（`openai` / `anthropic` / `responses`）调用。**不得以 Python / Node 子进程或解释器承载**（§1.5 禁止层已含 GC 运行时，§19.3 单二进制）。本机 `~/.ocr-tool` 的 Python 实现仅作设计参考与算法来源，不进入运行依赖。
 
-⑦ **视觉默认经反向委派，daemon 不持有字节**：判定 `need_pixels=false` 且 daemon 无本地 VLM 时，
-视觉描述 / OCR 走 §18.7 反向委派，把**原 image 引用**交给宿主会话模型（DSH 由官方 `readImageRequest`
-按目标宽高与 maxBytes 缩放 / 编码 / 缓存）；daemon 只携带 `attachmentId` 与元信息，**绝不 base64
-搬运图片字节**。仅当宿主无回调、且部署显式开启 `dataBase64` 降级（≤256 KiB）时才允许内联，并计入
-预算与告警。`need_pixels` 判定：intent=`visual`，或来源工具契约本身即「把图返回给模型」（如
-`read_image`）→ 保留原图；其余 → 生成文本。
+⑦ **视觉默认经反向委派，daemon 不持有字节**：判定 `need_pixels=false` 时，本地 VLM 档只在
+请求**已显式携带** `dataBase64`（≤256 KiB）时可用——daemon 把该字节组装成 data URI 的 image
+content part 送本地 vision 槽位（task=describe），不主动解码、不向外取字节。只有 `attachmentId`
+而无字节的附件（DSH / pi 默认形态）走 §18.7 反向委派，把**原 image 引用**交给宿主会话模型
+（DSH 由官方 `readImageRequest` 按目标宽高与 maxBytes 缩放 / 编码 / 缓存）；daemon 只携带
+`attachmentId` 与元信息，**绝不自行 base64 搬运图片字节**。两档谁先由 `policy.slmPrefer`
+决定（缺省 delegate 宿主优先），任一档失败即走下一档，都不可用则保留原图 + 元信息
+（`SLOT_UNAVAILABLE`）。`need_pixels` 判定：intent=`visual`，或来源工具契约本身即「把图返回给
+模型」（如 `read_image`）→ 保留原图；其余 → 生成文本。
+
+⑧ **表格结构经独立 worker，主进程不持 ORT**：需要表格结构（行列单元格）时，daemon 按需
+spawn `toolgate-table` worker（PP-StructureV3：PP-DocLayoutV3 + SLANeXt/SLANet+），经
+stdin/stdout JSON 传递图片字节与 Markdown 结果。worker 缺失 / 下载失败 / 超时 / 非零退出
+一律降级为纯 OCR 文本并如实告知（⑤）。**不把 oar-ocr / ONNX Runtime 编进 daemon**——
+native 崩溃会带走整个进程（§18.1），隔离到子进程后只死 worker。是否启用由**运行时**决定
+（配置 / worker 是否存在），不是编译期写死；表格是低频需求，不值得让默认构建背依赖（§19.6）。
+**表格分流按 OCR 结果形态走三条路**（2026-12-03 实测校正）：
+① **字符画表格**（≥2 行各含 ≥2 个 `|`，即 Markdown/ASCII 源码截图）→ OCR 文本本身就是
+Markdown，**直接规整，不送 worker**——SLANet 看到的是「一堆竖线字符」，会把正确结构推断坏
+（实测 4 列被识别成 2 列）；② **有线 / 空白对齐表格**（≥3 个视觉行各有 ≥2 个单元格）→ **先用 bbox 位置重建**
+（y 聚类成行、列数取行内单元格数众数、1D K-means 求列中心）——引擎的逐行 bbox 其实很准，
+实测 4×5 有线表格行列全对；③ 复杂表格（合并单元格等）才兜底送 worker。**送 worker 前
+小图放大 2x**。**为什么不让 worker 处理有线表格**：PaddleOCR 官方 issue #16570 承认
+`RT-DETR-L_wired_table_cell_det`「有线表格漏检严重」，官方建议是微调模型或改用
+PaddleOCR-VL；bbox 重建绕开该缺陷，且快得多（纯 Rust、不 spawn 子进程）。
+**按图片内容自动选处理方式（不依赖 decide 判图）**：本机 decide 槽位（d3-nano）不支持图片输入
+（实测 501，需 `--mmproj`），故用**确定性特征**路由：① 表格（bbox 重建 / 字符画）→ VLM 的
+OCR 档（字符画加 strict 指令）；② 文本密集（≥20 字符或 ≥3 行）→ 本地 OCR 结果即可，省一次
+VLM 往返；③ 文本稀疏或本地无文字（照片 / 图表）→ **交回反向委派**（宿主会话模型做描述，更强；
+本地 VLM 只擅长 OCR）；④ 委派不可用时回退元信息档，如实告知（`SLOT_UNAVAILABLE`）。
+**图片不会「既 OCR 又原图双发」**：`need_pixels` 判定后，只有 `intent=visual` 或
+来源工具本身返回像素（`read_image` / `screenshot` 类）才保留原图；其余只给文本，
+委派时也只携带 `attachmentId` + 元信息、不带字节（§18.7）。
+
+**bbox 结果再升 VLM 的触发位置**：只有 `tableVia=bbox` 的表格才用 vision 槽位的 HTTP
+VLM（如 PaddleOCR-VL）精读一次（实测有线表格 4×5 全对、0.8s）——这是 VLM 唯一该被
+触发的地方（本地 OCR 几乎不会「失败」，所以「失败才升」永远不会触发）。字符画表格
+（`char_markdown`）**不升**：本地规整比 VLM 准（实测 VLM 会把 4 列丢成 3 列）。
+**结果须校验**：worker 返回的 Markdown 必须真含表格（`<table>` 或 ≥2 行竖线），否则保留原
+OCR 文本（⑤ 不假装成功）。`structuredContent` 用 `tableStructured` / `tableVia`
+（`char_markdown` / `model`）如实映射走了哪条路。
 
 ### 4.1 每个工具的三层
 

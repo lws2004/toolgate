@@ -6,6 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 description = "常驻感知治理 daemon：在本地回环 HTTP / Unix socket 上暴露 govern 与 pre 两个接缝"
 
+[features]
+# 默认构建完整版：带本地 OCR 与表格 worker 代理（用户要求「每次同步构建完整版」）。
+# 纯 L0 版用 `cargo build --release --no-default-features` 构建（§19.3 仍可达）。
+default = ["vision-native", "vision-native-table", "external-protocols"]
+# 视觉 / OCR 原生推理（§19.6 可选层）。rusto-rs 纯 Rust，不破坏单二进制（§19.3）。
+vision-native = ["dep:rusto-rs"]
+# 表格 / 文档结构（§19.6 可选层）。不把 oar-ocr/ORT 编进 daemon：
+# 改为按需 spawn 独立 worker 二进制（方案：子进程 worker），主二进制保持纯净。
+vision-native-table = ["vision-native", "dep:base64"]
+# 外部模型协议客户端（HTTP）：默认开启，否则所有 HTTP 槽位（vision/summarize/rerank）不可用。
+external-protocols = ["toolgate-core/external-protocols"]
+
 [dependencies]
 toolgate-core = { path = "../toolgate-core" }
 serde.workspace = true
@@ -13,3 +25,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "time", "io-util"] }
 anyhow.workspace = true
 tracing.workspace = true
+rusto-rs = { version = "0.4.1", optional = true }
+base64 = { workspace = true, optional = true }
+
+[[example]]
+name = "ocr_probe"
+required-features = ["vision-native"]
