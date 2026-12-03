@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "mode": "live",
+  "labelSource": "local-model-annotated-2026-12-03",
+  "samples": 6,
+  "threshold": 0.5,
+  "hardware": {
+    "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64"
+  },
+  "timestamp": "2026-12-03T07:42:03+00:00",
+  "stats": {
+    "matched": 5,
+    "total": 6,
+    "accuracy": 0.8333,
+    "lowConfidenceCount": 0,
+    "lowConfidenceRatio": 0.0
+  },
+  "errors": [],
+  "note": "F3 路径本地模型复核标注（§15.2），可作回归基线；非人工真值"
+}

@@ -143,10 +143,11 @@ def main(argv: list[str] | None = None) -> int:
             results.extend(rows)
             errors.extend(errs)
 
+    report_label = samples[0].get("labelSource", "fixture-reference") if samples else "none"
     report = {
         "ok": not errors,
         "mode": args.mode,
-        "labelSource": samples[0].get("labelSource", "fixture-reference") if samples else "none",
+        "labelSource": report_label,
         "samples": len(samples),
         "threshold": args.threshold,
         "hardware": {"platform": platform.platform(), "machine": platform.machine()},
@@ -156,7 +157,15 @@ def main(argv: list[str] | None = None) -> int:
         "note": (
             "fixture 模式只验证统计逻辑，accuracy 不是模型准确率"
             if args.mode == "fixture"
-            else "live 模式使用参考标注；准确率需人工/云端标注后重跑才算 §15.6 实测"
+            else (
+                "人工/云端标注：可作为 §15.6 实测口径"
+                if report_label.startswith("human-annotated-")
+                else (
+                    "F3 路径本地模型复核标注（§15.2），可作回归基线；非人工真值"
+                    if report_label.startswith("local-model-annotated-")
+                    else "live 模式使用参考标注；准确率需标注替换后才算 §15.6 实测"
+                )
+            )
         ),
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
