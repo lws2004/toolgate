@@ -871,6 +871,21 @@ daemon 暴露**只读诊断接口**，供薄适配器在宿主设置页显示「
 - 报告走宿主日志，不注册工具、不改工具签名、不新增 MCP 能力，符合 §2 红线第 1 条与
   §4.0a「不登记工具」。
 
+**插件配置槽位与生效边界**：设置页可暴露六个槽位的模型绑定字段（`source` / `base_url` /
+`model` / `serves` / `api_key_env`），保存时写入 core 配置文件（默认 `~/.toolgate/config.yaml`），
+写前调用 `toolgate config check --json` 校验：校验失败不落盘、不重启，并回显可执行错误；
+成功后再触发生效。core 配置仍不支持热加载（§18.9），因此分两种生命周期：
+
+- 插件**自己 spawn 的实例**（`daemonManage=true`，§18.2）：插件可 `stop` + `ensure` 重启它，
+  只影响本信任域，不 kill 外部 daemon；
+- **外部常驻实例**：默认不重启，报告「已保存，下一次 daemon 启动时生效」；只有显式开启
+  `allowSharedDaemonRestart` 才允许经服务管理器 kickstart，避免一个 agent 的设置页中断其他会话。
+
+**未配置不是错误**：槽位字段全空时不写配置、不改接缝、不阻断治理，按 §3.8 的
+本地 SLM → 宿主委派 → L0 降级链继续工作。实时回显只反映「当前 daemon 已生效能力」
+（`GET /capabilities`），并区分「已保存待重启」与「当前生效」两态；设置页保存后由宿主重载
+插件重新报告，运行期以有界间隔刷新，定时器在插件卸载时清理。
+
 #### `pre` 接口（写侧）
 
 - 触发：宿主内置 `write` / `edit` **执行前**（dsh `tools/pre-execute`、pi `beforeToolCall`）经薄适配器调用；
