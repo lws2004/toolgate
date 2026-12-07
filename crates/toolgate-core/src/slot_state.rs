@@ -55,6 +55,9 @@ pub struct SlotHealth {
     pub disabled_kind: Option<FailureKind>,
     /// 禁用时刻（毫秒，注入时钟）；transient 禁用后用于冷却判定。
     pub disabled_at_ms: Option<u64>,
+    /// 半开探测在途标志（single-flight，§3.11）：recovering 期间只允许一个真实探测。
+    /// 入口只读短路不置位；client 内部 admit 占位；on_success/on_failure 清除。
+    pub probe_in_flight: bool,
 }
 
 /// 失败类别：形状完全不符直接硬禁用，其余按连续失败计数 + 冷却恢复（§3.11）。
@@ -118,6 +121,7 @@ impl SlotHealthMap {
 
     /// 冷却到期把 transient 禁用推进到 recovering（半开）；其余状态不变。
     /// 返回是否刚进入 recovering，供调用方决定是否记录探测告知。
+    /// 不置 probe_in_flight——占位由 admit 做，入口只读短路可安全反复调用。
     pub fn maybe_recover(&mut self, slot: SlotKind, now_ms: u64) -> bool {
         let h = &mut self.entries[slot_index(slot)];
         if h.state != SlotState::Disabled || h.disabled_kind != Some(FailureKind::Transient) {
@@ -135,6 +139,22 @@ impl SlotHealthMap {
         due
     }
 
+    /// single-flight 占位（§3.11）：recovering 态只允许一个真实探测在途。
+    /// 已占位则拒绝（并发/连续调用都不再发第二个探测）；否则占位放行。
+    /// 与 maybe_recover 分开：daemon 入口只读短路不占位，client 内部 admit 唯一占位。
+    pub fn claim_probe(&mut self, slot: SlotKind) -> bool {
+        let h = &mut self.entries[slot_index(slot)];
+        if h.state != SlotState::Recovering {
+            return true; // 非半开态：正常调用，不受 single-flight 限制
+        }
+        if h.probe_in_flight {
+            false
+        } else {
+            h.probe_in_flight = true;
+            true
+        }
+    }
+
     /// 首次真实调用 / 半开探测成功即视为校验通过；成功重置连续失败计数。
     /// transient disabled 只能靠冷却半开或显式验证恢复；shape mismatch 只能改配置重启。
     pub fn on_success(&mut self, slot: SlotKind) {
@@ -143,6 +163,7 @@ impl SlotHealthMap {
         h.reason = None;
         h.disabled_kind = None;
         h.disabled_at_ms = None;
+        h.probe_in_flight = false;
         match h.state {
             SlotState::Declared
             | SlotState::Verified
@@ -159,6 +180,8 @@ impl SlotHealthMap {
     pub fn force_usable(&mut self, slot: SlotKind) {
         let h = &mut self.entries[slot_index(slot)];
         h.state = SlotState::Recovering;
+        // 显式验证绕过 single-flight 占位：清掉可能残留的在途标志。
+        h.probe_in_flight = false;
     }
 
     pub fn on_failure(
@@ -171,6 +194,7 @@ impl SlotHealthMap {
         let h = &mut self.entries[slot_index(slot)];
         h.failure_count += 1;
         h.reason = Some(reason.into());
+        h.probe_in_flight = false; // 探测失败/任何失败都释放在途标志
         match kind {
             FailureKind::ShapeMismatch => {
                 h.state = SlotState::Disabled;
@@ -363,6 +387,41 @@ mod tests {
         m.on_failure(SlotKind::Decide, "探测失败", FailureKind::Transient, 2000);
         assert_eq!(m.status(SlotKind::Decide).state, SlotState::Disabled);
         assert_eq!(m.cooldown_remaining_ms(SlotKind::Decide, 2000), Some(1000));
+    }
+
+    #[test]
+    fn single_flight_allows_one_probe_only() {
+        let mut m = SlotHealthMap::with_policy(3, 1000);
+        for i in 0..3 {
+            m.on_failure(SlotKind::Decide, "网络抖动", FailureKind::Transient, i * 100);
+        }
+        assert!(m.maybe_recover(SlotKind::Decide, 2000));
+        assert_eq!(m.status(SlotKind::Decide).state, SlotState::Recovering);
+        // 入口只读短路反复调用不占位：is_usable 仍 true。
+        assert!(m.is_usable(SlotKind::Decide));
+        assert!(m.is_usable(SlotKind::Decide));
+        // 真正准入只有一个能占位：第二个并发探测被拒。
+        assert!(m.claim_probe(SlotKind::Decide));
+        assert!(!m.claim_probe(SlotKind::Decide));
+        // 探测失败回写：清标志、回 disabled 并重置冷却。
+        m.on_failure(SlotKind::Decide, "探测失败", FailureKind::Transient, 2000);
+        assert_eq!(m.status(SlotKind::Decide).state, SlotState::Disabled);
+        assert!(!m.status(SlotKind::Decide).probe_in_flight);
+    }
+
+    #[test]
+    fn probe_success_clears_in_flight() {
+        let mut m = SlotHealthMap::with_policy(3, 1000);
+        for i in 0..3 {
+            m.on_failure(SlotKind::Rerank, "抖动", FailureKind::Transient, i);
+        }
+        assert!(m.maybe_recover(SlotKind::Rerank, 5000));
+        assert!(m.claim_probe(SlotKind::Rerank));
+        m.on_success(SlotKind::Rerank);
+        assert_eq!(m.status(SlotKind::Rerank).state, SlotState::Verified);
+        assert!(!m.status(SlotKind::Rerank).probe_in_flight);
+        // 恢复后正常调用不受 single-flight 限制（非 recovering 态 claim 恒 true）。
+        assert!(m.claim_probe(SlotKind::Rerank));
     }
 
     #[test]

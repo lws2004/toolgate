@@ -273,7 +273,7 @@ impl LocalSlotBackend {
     /// HTTP VLM 槽位（如 PaddleOCR-VL）转录：表格场景的高精度档（§4.0a ⑧）。
     fn http_vlm_text(&self, image: &Value, task: VisionTask, strict_table: bool) -> Option<String> {
         // native OCR 在本地引擎跑（不经 client，无冷却意义）；只有 HTTP VLM 档需查槽位准入。
-        if !self.client.admit(SlotKind::Vision) {
+        if !self.client.can_call(SlotKind::Vision) {
             return None;
         }
         // 字符画表格需要特化指令：VLM 默认会丢列/合并列（实测 4 列变 3 列）。
@@ -301,7 +301,7 @@ impl LocalSlotBackend {
 impl LocalSlots for LocalSlotBackend {
     fn summarize(&self, text: &str) -> Option<String> {
         // §3.11 高效：禁用槽位直接短路，不 spawn 线程再快速失败。
-        if !self.client.admit(SlotKind::Summarize) {
+        if !self.client.can_call(SlotKind::Summarize) {
             return None;
         }
         let input = SummarizeInput {
@@ -316,7 +316,7 @@ impl LocalSlots for LocalSlotBackend {
     }
 
     fn classify_shape(&self, text: &str) -> Option<String> {
-        if !self.client.admit(SlotKind::Classify) {
+        if !self.client.can_call(SlotKind::Classify) {
             return None;
         }
         let sample: String = text.chars().take(2000).collect();
@@ -346,7 +346,7 @@ impl LocalSlots for LocalSlotBackend {
     }
 
     fn rerank(&self, query: &str, text: &str, limit: usize) -> Option<String> {
-        if !self.client.admit(SlotKind::Rerank) {
+        if !self.client.can_call(SlotKind::Rerank) {
             return None;
         }
         let documents: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -389,7 +389,7 @@ impl LocalSlots for LocalSlotBackend {
 
     /// embedding 槽位：按契约上限分批取向量；任一批失败或维度不齐按不可用返回。
     fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f64>>> {
-        if texts.is_empty() || !self.client.admit(SlotKind::Embedding) {
+        if texts.is_empty() || !self.client.can_call(SlotKind::Embedding) {
             return None;
         }
         let mut vectors: Vec<Vec<f64>> = Vec::new();
@@ -417,7 +417,7 @@ impl LocalSlots for LocalSlotBackend {
     /// 错误归因（§4.0a）：按命名问题向本地 decide 槽位要概率。
     /// 只送有界样本，避免把整段错误栈塞进 prompt；概率形状不符按不可用降级。
     fn decide_error(&self, text: &str) -> Option<Value> {
-        if !self.client.admit(SlotKind::Decide) {
+        if !self.client.can_call(SlotKind::Decide) {
             return None;
         }
         let sample: String = text.chars().take(2000).collect();

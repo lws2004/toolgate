@@ -593,7 +593,7 @@ declared（配置声明）
   → degraded（单次失败，按 §7.3 降级）
   → disabled（连续 N 次失败，默认 3；或形状完全不符）
      ├─ transient 禁用：冷却（slm.recovery_cooldown_secs，默认 60s）到期 → recovering（半开）
-     │    → 下一次真实调用放行一次：成功 → verified（计数清零）；失败 → 回 disabled 重置冷却
+     │    → single-flight 只放行一个真实探测：成功 → verified（计数清零）；失败 → 回 disabled 重置冷却
      └─ shape mismatch 禁用：硬禁用，不自动恢复
               → 改配置（移除 serves / 换模型 / 换 adapter）并重启恢复；
                 或显式验证（§18.7 POST /capabilities/verify）强制重试一次
@@ -601,7 +601,7 @@ declared（配置声明）
 
 - 状态是进程内可丢弃缓存（§22.5），不持久化；重启重新校验；
 - `toolgate list` 显示每个槽位的状态（verified / degraded / disabled / recovering + 原因 + 失败计数 + 冷却剩余）；
-- disabled 后**冷却期内**不再尝试，避免每次都花一次失败调用；冷却到期后可放行一次探测（半开），避免网络抖动恢复后永久禁用（§3.11「只在必须时探测」）；
+- disabled 后**冷却期内**不再尝试，避免每次都花一次失败调用；冷却到期后进入半开，**single-flight**：只允许一个真实探测在途，并发 / 连续的其它调用直接降级，不各发一次探测——避免恢复窗口内又叠一堆失败调用（§3.11「只在必须时探测」）；探测结果回写才释放名额，成功回 verified、失败重置冷却；入口只读短路不占名额、client 内部 admit 唯一占位；
 - **recovering 不是对外 `slmStatus` 的新值**（§7.3 封闭四态不变）：它映射到 `degraded`，细粒度状态只在 `toolgate list` 与 `GET /capabilities`（§18.7）暴露。
 
 **两条禁用路径的恢复差异（决策）**：`Transient`（连接失败 / 超时 / 5xx）是暂时故障，自动冷却半开；`ShapeMismatch`（输出不符契约）是能力问题，自动重试只会反复失败，故保持硬禁用，只能改配置重启或显式验证。这与 §3.11「不做静默转换」同源：不把能力问题伪装成暂时故障。

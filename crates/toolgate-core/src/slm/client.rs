@@ -1537,14 +1537,19 @@ impl SlotClient {
         health.on_failure(slot, reason, kind, now_ms());
     }
 
-    /// 调用准入（§3.11）：冷却到期把 transient 禁用推进到 recovering 并放行一次；
-    /// 冷却期内 disabled 仍拒绝，调用方按 ClientUnavailable 降级。
-    /// 公开供 daemon 后端入口先短路：禁用槽位不必 spawn 线程再快速失败（高效，§22.5）。
-    /// 幂等：入口与各调用方法内部都调，recovering 只推进一次。
+    /// daemon 入口只读短路（§3.11 高效）：禁用槽位不必 spawn 线程再快速失败。
+    /// 不推进状态、不占 single-flight 名额——真正的准入由各调用方法内的 admit 做。
+    pub fn can_call(&self, slot: SlotKind) -> bool {
+        self.health.lock().expect("健康状态锁中毒").is_usable(slot)
+    }
+
+    /// 调用准入（§3.11）：冷却到期把 transient 禁用推进到 recovering；
+    /// recovering 态用 single-flight 只放行一个真实探测，其余并发/连续调用拒绝。
+    /// 只在 client 调用方法内部调，是唯一占位点。
     pub fn admit(&self, slot: SlotKind) -> bool {
         let mut health = self.health.lock().expect("健康状态锁中毒");
         health.maybe_recover(slot, now_ms());
-        health.is_usable(slot)
+        health.is_usable(slot) && health.claim_probe(slot)
     }
 
     /// 显式验证（§18.7 POST /capabilities/verify）：绕过 disabled 强制放行一次。
