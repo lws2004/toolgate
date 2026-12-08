@@ -2,6 +2,8 @@
 
 本地常驻的感知增强层：拦截 agent（pi / dsh）内置工具的输出，在结果进入 agent 上下文之前理解、治理，压成可决策的形状。增强模型可为本地 SLM，也可反向委派给 agent 会话模型。
 
+仓库结构：Rust 核心（daemon / CLI）在根 `crates/`，DSH 宿主薄适配器在 `adapters/dsh/`（同仓独立模块，零执行逻辑、零工具声明，只走 `govern` / `pre` 接缝，见 §18.2 / ADR 0012）。
+
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Status](https://img.shields.io/badge/architectural--review-v2-yellow)

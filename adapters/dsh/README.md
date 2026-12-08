@@ -4,7 +4,7 @@ toolgate 的 **DSH 薄适配器**：把宿主内置工具（read / bash / edit /
 
 - **零执行逻辑、零工具声明**：不注册 MCP 工具，不接管执行；只监听 Cordis 的两个瀑布接缝。
 - **免白名单**：钩子是全局的，按返回形状路由由 daemon 侧 `sniff_shape` 判定。
-- 架构依据：[架构 §18.2 / §18.6 / §18.7](https://github.com/toolgate)（适配器独立仓、核心仓零框架痕迹；多宿主共享一个常驻 daemon）。
+- 架构依据：[架构 §18.2 / §18.6 / §18.7](https://github.com/lws2004/toolgate)（适配器为同仓独立模块、核心仓零框架痕迹；各宿主按信任域拉起自己的 daemon 实例）。
 
 ## 它做什么
 
@@ -25,7 +25,7 @@ toolgate 的 **DSH 薄适配器**：把宿主内置工具（read / bash / edit /
    # ~/.dsh/cordis.patch.yml
    - insert:
        - id: toolgate-adapter
-         name: "file:///Users/you/workspace/toolgate-dsh-adapter/index.js"
+         name: "file:///Users/you/workspace/toolgate/adapters/dsh/index.js"
          config:
            socketPath: "/Users/you/.toolgate/daemon.sock"
            govern: true
@@ -95,7 +95,7 @@ npm test                           # 等价于 node --test --test-concurrency=1 
 bun test test/*.test.mjs           # 或 bun run test:bun；bun 1.4.4 没有 bun --test 入口
 ```
 
-集成用例默认使用 `/Users/lanws/workspace/toolgate/target/release/toolgate`（可用 `TOOLGATE_BIN` 覆盖）；找不到二进制时该套件自动 skip。当前：**77 通过 / 0 失败**（`npm test` 串行口径；`bun test` 口径 72 pass / 0 fail，两者对 skip 用例的计数不同）。含真实 socket 往返、长文截断落盘、PRE_STALE 拒绝、插件装载冒烟、委派协议单测、多 agent 缓存隔离、分级超时与超时告知，fail-closed 拒绝、`DEGRADED` 告警与 JSONL 落盘单测，dispatch 覆盖观测（§15.6，全模式）、监控聚合与 Host 路由单测，以及 lazy-CJS 产物格式断言。连接复用的 keep-alive agent 在插件卸载（`ctx.effect`）与测试 teardown 时由 `releaseDaemonAgent` 释放；GET 请求不再虚报 `content-length`，避免 daemon 按长度读 body 时超时。按需拉起的 daemon 由 `<socket>.owner` 记录 pid：宿主被强杀后下次加载会认领同一实例（校验 pid + 命令行）并恢复空闲计时；socket 丢失但进程仍在则先回收再拉起；owner 缺失时按外部实例处理，绝不 kill。
+集成用例默认使用 `仓库根 /Users/you/workspace/toolgate/target/release/toolgate`（可用 `TOOLGATE_BIN` 覆盖）；找不到二进制时该套件自动 skip。当前：**77 通过 / 0 失败**（`npm test` 串行口径；`bun test` 口径 72 pass / 0 fail，两者对 skip 用例的计数不同）。含真实 socket 往返、长文截断落盘、PRE_STALE 拒绝、插件装载冒烟、委派协议单测、多 agent 缓存隔离、分级超时与超时告知，fail-closed 拒绝、`DEGRADED` 告警与 JSONL 落盘单测，dispatch 覆盖观测（§15.6，全模式）、监控聚合与 Host 路由单测，以及 lazy-CJS 产物格式断言。连接复用的 keep-alive agent 在插件卸载（`ctx.effect`）与测试 teardown 时由 `releaseDaemonAgent` 释放；GET 请求不再虚报 `content-length`，避免 daemon 按长度读 body 时超时。按需拉起的 daemon 由 `<socket>.owner` 记录 pid：宿主被强杀后下次加载会认领同一实例（校验 pid + 命令行）并恢复空闲计时；socket 丢失但进程仍在则先回收再拉起；owner 缺失时按外部实例处理，绝不 kill。
 
 ## 插件页监控面板（§15.6）
 

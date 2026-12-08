@@ -385,7 +385,7 @@ flowchart TD
         Builtin --> OS
     end
 
-    subgraph Adapter["🔌 薄适配器（独立仓，一期 pi / dsh）"]
+    subgraph Adapter["🔌 薄适配器（同仓独立模块，一期 pi / dsh）"]
         Hook["读侧 hooks<br/>dsh tools/post-execute<br/>pi afterToolCall"]
         PreHook["写侧 hooks<br/>dsh tools/pre-execute<br/>pi beforeToolCall"]
     end

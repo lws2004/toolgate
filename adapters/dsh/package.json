@@ -49,10 +49,10 @@
     "@deepseek-ai/dsh-tools": "0.2.2-rc.3",
     "@deepseek-ai/schemastery": "~3.19.0"
   },
-  "homepage": "https://github.com/lws2004/toolgate-dsh-adapter",
+  "homepage": "https://github.com/lws2004/toolgate",
   "repository": {
     "type": "git",
-    "url": "https://github.com/lws2004/toolgate-dsh-adapter.git"
+    "url": "https://github.com/lws2004/toolgate.git"
   },
   "author": "toolgate",
   "icon": "./icon.svg",
