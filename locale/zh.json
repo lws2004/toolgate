@@ -1,0 +1,4 @@
+{
+  "title": "toolgate 适配器",
+  "description": "把 DSH 内置工具的返回与写前参数搬到 toolgate daemon 的 govern/pre 接缝。"
+}

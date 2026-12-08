@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="toolgate adapter">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0C447C"/>
+  <path d="M18 22h28M18 32h28M18 42h18" stroke="#B5D4F4" stroke-width="5" stroke-linecap="round"/>
+</svg>

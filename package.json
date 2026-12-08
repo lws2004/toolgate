@@ -1,0 +1,63 @@
+{
+  "name": "@toolgate/dsh-adapter",
+  "version": "0.1.0",
+  "description": "toolgate 的 DSH 薄适配器：把宿主内置工具的返回与写前参数搬到常驻 daemon 的 govern/pre 接缝，零执行逻辑、零工具声明。",
+  "type": "module",
+  "main": "index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "src/client",
+    "scripts/build-client.mjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "test:bun": "bun test test/*.test.mjs",
+    "build:client": "bun scripts/build-client.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "cordis",
+    "toolgate",
+    "govern",
+    "pre"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.3",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "homepage": "https://github.com/lws2004/toolgate-dsh-adapter",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lws2004/toolgate-dsh-adapter.git"
+  },
+  "author": "toolgate",
+  "icon": "./icon.svg",
+  "meta": {
+    "title": "toolgate 适配器",
+    "description": "把 DSH 内置工具的返回与写前参数搬到 toolgate daemon 的 govern/pre 接缝。"
+  }
+}

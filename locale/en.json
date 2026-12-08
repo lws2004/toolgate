@@ -1,0 +1,4 @@
+{
+  "title": "toolgate adapter",
+  "description": "Bridges DSH built-in tool results and pre-write arguments to the toolgate daemon govern/pre seams."
+}
