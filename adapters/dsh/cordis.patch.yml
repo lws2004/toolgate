@@ -1,0 +1,15 @@
+# toolgate DSH 适配器自身 bundle patch：insert 自身 + 默认配置。
+# 作为 bundle 安装时由宿主 reconcile；本地 file:// 直挂见 README「安装与启用」。
+- insert:
+    - id: toolgate-adapter
+      name: "@toolgate/dsh-adapter"
+      config:
+        # 与 daemon 启动时的 --socket 必须一致（默认相对 cwd 的 .toolgate/daemon.sock）
+        socketPath: "/Users/lanws/workspace/toolgate/.toolgate/daemon.sock"
+        govern: true
+        pre: true
+        # 默认 fail-closed（CONFIG_DEFAULTS.failOpen=false）；仅调试期需要放行时显式设 true：
+        # failOpen: true
+        timeoutMs: 30000
+        intent: raw
+        isolation: summary
