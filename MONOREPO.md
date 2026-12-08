@@ -33,5 +33,5 @@ bun test test/*.test.mjs
 
 - `lws2004/toolgate` 是唯一主仓；`toolgate-dsh-adapter` 已以 `git subtree` 方式并入
   `adapters/dsh/`，保留 squashed 提交历史。
-- 旧仓 `lws2004/toolgate-dsh-adapter` 的归档/重定向由不可逆操作门控管理，确认前保持原样。
+- 旧仓 `lws2004/toolgate-dsh-adapter` 已归档，描述与 homepage 均指向 `lws2004/toolgate`。
 - 适配器 `package.json` 的 `homepage` / `repository` 已指向本仓。
