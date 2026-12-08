@@ -558,7 +558,7 @@ _meta 即可。pi 侧对应 model.inputLimits.images。
 | 形态 | 状态 | 用途 |
 |---|---|---|
 | 宿主管 daemon（HTTP / Unix socket，提供 `govern` + `pre`） | 唯一目标形态 | 主路径，由宿主薄适配器按需拉起、空闲退出、配置变更自动重启；调用方持有连接并复用（§18.7） |
-| 宿主薄适配器（独立仓，一期 pi / dsh） | 目标形态 | 挂宿主接缝 → 转 `govern`/`pre` → 写回；零执行逻辑；负责拉起 / 重启本信任域的 daemon 实例（见下） |
+| 宿主薄适配器（同仓独立模块，一期 pi / dsh） | 目标形态 | 挂宿主接缝 → 转 `govern`/`pre` → 写回；零执行逻辑；负责拉起 / 重启本信任域的 daemon 实例（见下） |
 | MCP Server（stdio，六个工具） | **下线**（可保留 `serve` 仅作调试通道，见 §8） | 不再作为对外集成主路径 |
 | 插件 SDK（在宿主进程内跑工具） | **不做** | 见下 |
 
@@ -703,7 +703,7 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 
 **逐宿主接入要点**：
 
-1. **适配器独立仓**（决策 2）：薄适配器挂上述接缝，把「工具返回 / 写前请求」转成
+1. **适配器同仓独立模块**（决策 2）：薄适配器挂上述接缝，把「工具返回 / 写前请求」转成
    `govern` / `pre` 调用，再把结果写回宿主；**核心仓零框架依赖、零宿主 SDK 代码**。
 2. **DSH 配置**：装 `tools/post-execute` 与 `tools/pre-execute` 钩子（注册在宿主侧），
    钩子回调指向常驻 daemon 的本地回环地址；不注册 MCP server、无工具声明。
@@ -807,7 +807,7 @@ spill 与 snapshot 用「临时文件 + rename」：否则并发读可能读到�
 - 响应：`{content, structuredContent:{..., notices}, meta:{intent, slmStatus, confidence, redacted, truncated, spillPointer, noticeOverflow}, isError}`；列表响应仅在 rerank 实际执行时另带 `structuredContent.queryApplied`（`applied | rejected_non_natural | not_provided` 三态，见上）与 `chunked`（是否分批重排）；兜底路径（候选超上限或槽位不可用）不重排、不带该字段，以 `SLOT_UNAVAILABLE` 表示未排序；`notices` 与 MCP 工具返回同源（§4.4b）；`meta` 的 redacted/truncated 是派生视图，不单独承载告知；
 - 处理链与 `read` 相同：类型/大小检查 → 截断/落盘 → 脱敏（含路径用户名）→ 本地 SLM → 协商；web 内容按不可信来源处理（§15.1）；
 - 失败返回结构化 error + next；`govern.fail_open` 默认 `false`，不静默放行敏感内容。
-  （实现状态：daemon `/govern` 的 `govern_with_slots` 不产生「治理失败」的 Err，槽位不可用走 L0 降级；`fail_open` 的实际落点在宿主适配器调用 daemon 失败/超时的降级，属适配器独立仓，本仓无消费点。阶段 4 已确认该层位，`govern.fail_open` 保持拒绝写入配置以免配置幻觉（§18.9）；层位定义与默认值见 [ADR 0010](../decisions/0010-安全类配置段接线立项-isolation与路径呈现与治理失败策略.md)。适配器独立仓已按决策 3 落地：插件 `failOpen` 默认 `false`（fail-closed，返回结构化错误且不带原文）、仅显式配 `true` 才原样放行并记 `DEGRADED` 结构化告警；放行档告警双通道输出（stderr + `degradedLogPath` 指定的 JSONL 文件，默认 `~/.toolgate/degraded.jsonl`）。）
+  （实现状态：daemon `/govern` 的 `govern_with_slots` 不产生「治理失败」的 Err，槽位不可用走 L0 降级；`fail_open` 的实际落点在宿主适配器调用 daemon 失败/超时的降级，属适配器同仓独立模块，本仓无消费点。阶段 4 已确认该层位，`govern.fail_open` 保持拒绝写入配置以免配置幻觉（§18.9）；层位定义与默认值见 [ADR 0010](../decisions/0010-安全类配置段接线立项-isolation与路径呈现与治理失败策略.md)。适配器同仓独立模块已按决策 3 落地：插件 `failOpen` 默认 `false`（fail-closed，返回结构化错误且不带原文）、仅显式配 `true` 才原样放行并记 `DEGRADED` 结构化告警；放行档告警双通道输出（stderr + `degradedLogPath` 指定的 JSONL 文件，默认 `~/.toolgate/degraded.jsonl`）。）
 
 #### 可观测性（`GET /stats`）
 
