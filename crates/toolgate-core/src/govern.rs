@@ -22,7 +22,9 @@ use crate::notice::{
     budgeted_notices,
 };
 use crate::spill::SpillStore;
-use crate::truncate::{TruncationOptions, clamp_head_bytes, format_size, sample_ends, truncate_tail};
+use crate::truncate::{
+    TruncationOptions, clamp_head_bytes, format_size, sample_ends, truncate_tail,
+};
 
 /// 治理来源。kind 取 web|file|tool；tool / url / path 视来源可空。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -399,7 +401,9 @@ pub fn govern_with_policy(
     let mut actions: Vec<FallbackStep> = Vec::new();
     let mut retention: Option<f32> = None;
     for block in resp.content.iter_mut() {
-        let Some(text) = block.text.clone() else { continue };
+        let Some(text) = block.text.clone() else {
+            continue;
+        };
         let e = enforce_content_rules(&text, isolation, slots);
         if e.action.is_some() {
             block.text = Some(e.text);
@@ -542,7 +546,12 @@ fn structure_skeleton(text: &str) -> Option<String> {
 
 /// §8.7：降级后不返回原文，给一行结构化告知（行数 / 字节数 / 命中规则）；
 /// 有可行替代档时附该档产出的正文，否则只给告知。
-fn fallback_text(step: FallbackStep, text: &str, kinds: &[&'static str], body: Option<&str>) -> String {
+fn fallback_text(
+    step: FallbackStep,
+    text: &str,
+    kinds: &[&'static str],
+    body: Option<&str>,
+) -> String {
     let lines = text.lines().count();
     let bytes = text.len();
     let joined = kinds.join(",");
@@ -552,7 +561,9 @@ fn fallback_text(step: FallbackStep, text: &str, kinds: &[&'static str], body: O
         FallbackStep::Refuse => "内容因隔离策略被拒绝",
         FallbackStep::Redact => "内容已脱敏",
     };
-    let notice = format!("[ISOLATION_FALLBACK] {label}：{lines} 行 / {bytes} 字节；命中规则：{joined}；未返回原文。");
+    let notice = format!(
+        "[ISOLATION_FALLBACK] {label}：{lines} 行 / {bytes} 字节；命中规则：{joined}；未返回原文。"
+    );
     match body {
         Some(b) => format!("{notice}\n{b}"),
         None => notice,
@@ -907,7 +918,10 @@ fn process_vision(
         if data.trim().is_empty() {
             return None;
         }
-        let mime = b.mime_type.clone().unwrap_or_else(|| "image/png".to_owned());
+        let mime = b
+            .mime_type
+            .clone()
+            .unwrap_or_else(|| "image/png".to_owned());
         Some(json!({
             "type": "image_url",
             "image_url": { "url": format!("data:{mime};base64,{data}") },
@@ -949,21 +963,41 @@ fn process_vision(
             }
         }
         blocks.push(ContentBlock::text(text));
+        let mut notices = Vec::new();
         let structured = match origin {
             SlotOrigin::Local => {
                 let mut v = json!({ "shape": "vision", "needPixels": false, "local": true, "images": facts });
                 if let Some(m) = local_meta.borrow().as_ref() {
-                    for k in ["tableStructured", "tableVia"] {
+                    for k in [
+                        "tableStructured",
+                        "tableVia",
+                        "needsCrossCheck",
+                        "needsCrossCheckReason",
+                        "crossChecked",
+                        "crossCheckFailed",
+                        "crossCheckError",
+                        "crossCheckVia",
+                    ] {
                         if let Some(val) = m.get(k) {
                             v[k] = val.clone();
                         }
                     }
+                    if m.get("crossCheckFailed").and_then(Value::as_bool) == Some(true) {
+                        notices.push(Notice::Degraded {
+                            requested: OutputShape::Visual,
+                            actual: DegradedActual::Visual,
+                            reason: DegradeReason::CrossCheckFailed,
+                            slot: Some("vision".to_owned()),
+                        });
+                    }
                 }
                 v
             }
-            SlotOrigin::Delegated => json!({ "shape": "vision", "needPixels": false, "delegated": true, "model": model, "images": facts }),
+            SlotOrigin::Delegated => {
+                json!({ "shape": "vision", "needPixels": false, "delegated": true, "model": model, "images": facts })
+            }
         };
-        let mut resp = finish(blocks, structured, intent, Vec::new(), false, None, None);
+        let mut resp = finish(blocks, structured, intent, notices, false, None, None);
         resp.meta["slmStatus"]["vision"] = json!(origin.status());
         return resp;
     }
@@ -983,7 +1017,12 @@ fn process_vision(
         "degraded" => "本地视觉槽位降级",
         _ => "本地视觉槽位不可用",
     };
-    let delegate_state = if req.policy.as_ref().and_then(|p| p.delegate.as_ref()).is_some() {
+    let delegate_state = if req
+        .policy
+        .as_ref()
+        .and_then(|p| p.delegate.as_ref())
+        .is_some()
+    {
         "反向委派调用失败"
     } else {
         "反向委派未启用（适配器未挂载或 delegate=false）"
@@ -1061,46 +1100,47 @@ fn dedup_model_input_with(
 
     let mut batches = 0_usize;
     let mut semantic = false;
-    let representatives: Vec<&str> =
-        if unique.len() <= LONG_TEXT_DEDUP_MAX_LINES && text.len() <= LONG_TEXT_DEDUP_MAX_CHARS {
-            match slots {
-                Some(s) => {
-                    let mut vectors: Vec<Vec<f64>> = Vec::new();
-                    let mut complete = true;
-                    for chunk in unique.chunks(DEDUP_BATCH) {
-                        let texts: Vec<String> = chunk.iter().map(|line| (*line).to_owned()).collect();
-                        match s.embed(&texts) {
-                            Some(mut got) if got.len() == chunk.len() => {
-                                vectors.append(&mut got);
-                                batches += 1;
-                            }
-                            _ => {
-                                complete = false;
-                                break;
-                            }
+    let representatives: Vec<&str> = if unique.len() <= LONG_TEXT_DEDUP_MAX_LINES
+        && text.len() <= LONG_TEXT_DEDUP_MAX_CHARS
+    {
+        match slots {
+            Some(s) => {
+                let mut vectors: Vec<Vec<f64>> = Vec::new();
+                let mut complete = true;
+                for chunk in unique.chunks(DEDUP_BATCH) {
+                    let texts: Vec<String> = chunk.iter().map(|line| (*line).to_owned()).collect();
+                    match s.embed(&texts) {
+                        Some(mut got) if got.len() == chunk.len() => {
+                            vectors.append(&mut got);
+                            batches += 1;
                         }
-                    }
-                    if complete && vectors.len() == unique.len() {
-                        match crate::semantic_dedup::cluster_representatives(
-                            &unique,
-                            &vectors,
-                            DEDUP_THRESHOLD,
-                        ) {
-                            Some(clustered) => {
-                                semantic = true;
-                                clustered
-                            }
-                            None => unique.clone(),
+                        _ => {
+                            complete = false;
+                            break;
                         }
-                    } else {
-                        unique.clone()
                     }
                 }
-                None => unique.clone(),
+                if complete && vectors.len() == unique.len() {
+                    match crate::semantic_dedup::cluster_representatives(
+                        &unique,
+                        &vectors,
+                        DEDUP_THRESHOLD,
+                    ) {
+                        Some(clustered) => {
+                            semantic = true;
+                            clustered
+                        }
+                        None => unique.clone(),
+                    }
+                } else {
+                    unique.clone()
+                }
             }
-        } else {
-            unique.clone()
-        };
+            None => unique.clone(),
+        }
+    } else {
+        unique.clone()
+    };
 
     if representatives.len() == input_lines {
         return None;
@@ -1388,8 +1428,12 @@ fn process_error(
                 "decide"
             };
             let structured = match origin {
-                SlotOrigin::Local => json!({ "shape": "error", "error": view.to_structured(), "local": true }),
-                SlotOrigin::Delegated => json!({ "shape": "error", "error": view.to_structured(), "delegated": true, "model": model }),
+                SlotOrigin::Local => {
+                    json!({ "shape": "error", "error": view.to_structured(), "local": true })
+                }
+                SlotOrigin::Delegated => {
+                    json!({ "shape": "error", "error": view.to_structured(), "delegated": true, "model": model })
+                }
             };
             let mut resp = finish(
                 vec![ContentBlock::text(text.clone())],
@@ -1437,7 +1481,9 @@ fn natural_query(raw: Option<&str>) -> Option<&str> {
         return None;
     }
     // 元字符集与 §18.7「可测边界」保持一致（该处为唯一事实源，改这里须同步文档）。
-    const META: [char; 14] = ['^', '$', '\\', '|', '(', ')', '[', ']', '{', '}', '*', '+', '?', '/'];
+    const META: [char; 14] = [
+        '^', '$', '\\', '|', '(', ')', '[', ']', '{', '}', '*', '+', '?', '/',
+    ];
     if q.chars().any(|c| META.contains(&c)) || q.contains('<') || q.contains('>') {
         return None;
     }
@@ -1567,7 +1613,11 @@ fn process_listing(
                 intent,
                 rn,
                 false,
-                if clamp_kept.is_some() { Some(true) } else { None },
+                if clamp_kept.is_some() {
+                    Some(true)
+                } else {
+                    None
+                },
                 None,
             );
             resp.meta["slmStatus"]["rerank"] = json!(origin.status());
@@ -1727,7 +1777,8 @@ fn call_delegate(
 
 /// 错误归因的 decide 命名问题（§4.0a 错误处理器）。daemon 侧按此顺序发 DecideInput，
 /// core 侧按概率最高的类目选 reason 与 nextSteps；概率 < 0.6 不采纳（§7.2 门控下界）。
-pub const ERROR_DECIDE_QUESTIONS: [&str; 3] = ["input_error", "environment_error", "transient_error"];
+pub const ERROR_DECIDE_QUESTIONS: [&str; 3] =
+    ["input_error", "environment_error", "transient_error"];
 
 /// 从本地 decide 的概率映射成三段式 ErrorView：事实仍取自原文（保真），
 /// 原因与下一步按最高概率类目给出可执行项；无有效概率或形状不符返回 None。
@@ -1740,13 +1791,25 @@ fn error_view_from_decide(text: &str, scores: &Value) -> Option<ErrorView> {
         return None;
     }
     let (reason, next_step) = match label {
-        "input_error" => ("错误由输入参数或调用方式不符引起", "核对参数、路径与输入格式后重试"),
-        "environment_error" => ("错误由依赖服务或环境配置缺失引起", "检查依赖服务、端口与环境变量后重试"),
-        _ => ("错误疑似偶发（网络或时序）", "稍等后重跑一次；持续失败再查看完整日志"),
+        "input_error" => (
+            "错误由输入参数或调用方式不符引起",
+            "核对参数、路径与输入格式后重试",
+        ),
+        "environment_error" => (
+            "错误由依赖服务或环境配置缺失引起",
+            "检查依赖服务、端口与环境变量后重试",
+        ),
+        _ => (
+            "错误疑似偶发（网络或时序）",
+            "稍等后重跑一次；持续失败再查看完整日志",
+        ),
     };
     let mut view = error_view_from_text(text);
     view.reason = reason.to_owned();
-    view.next_steps = vec![next_step.to_owned(), "仍无法定位时按上方完整错误栈逐项排查".to_owned()];
+    view.next_steps = vec![
+        next_step.to_owned(),
+        "仍无法定位时按上方完整错误栈逐项排查".to_owned(),
+    ];
     Some(view)
 }
 
@@ -1845,7 +1908,11 @@ fn slm_base(slots: Option<&dyn LocalSlots>) -> Value {
 }
 
 fn apply_slm_base(resp: &mut GovernResponse, base: &Value) {
-    let Some(out) = resp.meta.get_mut("slmStatus").and_then(Value::as_object_mut) else {
+    let Some(out) = resp
+        .meta
+        .get_mut("slmStatus")
+        .and_then(Value::as_object_mut)
+    else {
         return;
     };
     let Some(src) = base.as_object() else {
@@ -2104,7 +2171,11 @@ mod tests {
         assert!(!text.contains("alice"), "text={text}");
         let redacted = resp.meta["contentRedacted"].as_array();
         assert!(
-            redacted.map(|a| a.iter().any(|v| v == "path_username" || v == "host_metadata")).unwrap_or(false),
+            redacted
+                .map(|a| a
+                    .iter()
+                    .any(|v| v == "path_username" || v == "host_metadata"))
+                .unwrap_or(false),
             "meta={}",
             resp.meta
         );
@@ -2129,8 +2200,11 @@ mod tests {
         assert!(!out.contains("aB3dE5gH7jK9mN2pQ4rS6tV8wX0yZ1"), "out={out}");
         let redacted = resp.meta["contentRedacted"].as_array();
         assert!(
-            redacted.map(|a| a.iter().any(|v| v == "high_entropy")).unwrap_or(false),
-            "meta={}", resp.meta
+            redacted
+                .map(|a| a.iter().any(|v| v == "high_entropy"))
+                .unwrap_or(false),
+            "meta={}",
+            resp.meta
         );
     }
 
@@ -2145,7 +2219,11 @@ mod tests {
         let out = resp.content[0].text.as_deref().unwrap_or("");
         assert!(out.contains("结构化骨架"), "out={out}");
         assert!(!out.contains("abcdefghijklmnopqrstuvwx"), "out={out}");
-        assert!(resp.meta["retention"].as_f64().unwrap_or(1.0) < 0.5, "meta={}", resp.meta);
+        assert!(
+            resp.meta["retention"].as_f64().unwrap_or(1.0) < 0.5,
+            "meta={}",
+            resp.meta
+        );
         let notices = resp.meta["decisionNotices"].to_string();
         assert!(notices.contains("structure"), "notices={notices}");
     }
@@ -2176,7 +2254,8 @@ mod tests {
             fallback_chain: vec![FallbackStep::Structure, FallbackStep::Refuse],
             ..crate::config::IsolationConfig::default()
         };
-        let text = "db_password=hunter2plaintext\naws_key=EXAMPLEKEY123456\nstripe_token=sk_test_example";
+        let text =
+            "db_password=hunter2plaintext\naws_key=EXAMPLEKEY123456\nstripe_token=sk_test_example";
         let mut req = req_text(text);
         req.intent = Some("raw".into());
         let resp = govern_with_policy(&req, &store("iso-skeleton"), None, None, &iso);
@@ -2334,7 +2413,9 @@ mod tests {
             }],
             intent: Some(intent.into()),
             query: None,
-            policy: Some(Policy { sample_embedding: None, rerank_chunk: None,
+            policy: Some(Policy {
+                sample_embedding: None,
+                rerank_chunk: None,
                 isolation: None,
                 slm_prefer: None,
                 delegate: Some(DelegateRef {
@@ -2416,7 +2497,9 @@ mod tests {
             );
         let mut req = req_text(&body);
         req.intent = Some("summary".into());
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
             delegate: Some(DelegateRef {
@@ -2446,7 +2529,9 @@ mod tests {
 error: kaboom
 exit code 3";
         let mut req = req_text(raw);
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
             delegate: Some(DelegateRef {
@@ -2503,7 +2588,9 @@ exit code 3";
         // 正文仍是原文（§4.0a 保真）；三段只进 structuredContent。
         assert_eq!(resp.content[0].text.as_deref(), Some(raw));
         assert_eq!(resp.meta["slmStatus"]["decide"], json!("local"));
-        let next = resp.structured_content["error"]["nextSteps"].as_array().unwrap();
+        let next = resp.structured_content["error"]["nextSteps"]
+            .as_array()
+            .unwrap();
         assert!(next[0].as_str().unwrap().contains("核对参数"));
     }
 
@@ -2521,7 +2608,13 @@ exit code 3";
         };
         let resp = govern_with_slots(&req, &store("err-low-conf"), Some(&slots), None);
         assert_eq!(resp.meta["slmStatus"]["decide"], json!("unavailable"));
-        assert!(resp.structured_content["error"]["nextSteps"].as_array().unwrap().len() >= 2);
+        assert!(
+            resp.structured_content["error"]["nextSteps"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2
+        );
     }
 
     #[test]
@@ -2537,7 +2630,11 @@ exit code 3";
             vision: Some("LOCAL-OCR"),
         };
         let resp = govern_with_slots(&req, &store("vision-local"), Some(&slots), None);
-        assert!(resp.content.iter().any(|b| b.text_str().contains("LOCAL-OCR")));
+        assert!(
+            resp.content
+                .iter()
+                .any(|b| b.text_str().contains("LOCAL-OCR"))
+        );
         assert_eq!(resp.structured_content["local"], json!(true));
         assert_eq!(resp.meta["slmStatus"]["vision"], json!("local"));
         assert!(!resp.content.iter().any(|b| b.is_image()));
@@ -2563,7 +2660,11 @@ exit code 3";
             resp: Ok(json!({ "ok": true, "text": "HOST-OCR", "model": "host" })),
         };
         let resp = govern_with_slots(&req, &store("vision-no-bytes"), Some(&slots), Some(&d));
-        assert!(resp.content.iter().any(|b| b.text_str().contains("HOST-OCR")));
+        assert!(
+            resp.content
+                .iter()
+                .any(|b| b.text_str().contains("HOST-OCR"))
+        );
         assert_eq!(resp.meta["slmStatus"]["vision"], json!("delegated"));
     }
 
@@ -2607,7 +2708,9 @@ exit code 3";
             .join("\n");
         let mut req = req_text(&body);
         req.intent = Some("summary".into());
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
             delegate: Some(DelegateRef {
@@ -2631,7 +2734,9 @@ exit code 3";
             .collect::<Vec<_>>()
             .join("\n");
         let mut req = req_text(&body);
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
             delegate: Some(DelegateRef {
@@ -2795,7 +2900,12 @@ exit code 3";
             status: Some(status),
             summary: None,
         };
-        let resp = govern_with_slots(&req_text("hello world"), &store("slm-status"), Some(&slots), None);
+        let resp = govern_with_slots(
+            &req_text("hello world"),
+            &store("slm-status"),
+            Some(&slots),
+            None,
+        );
         assert_eq!(resp.meta["slmStatus"]["decide"], json!("ready"));
         assert_eq!(resp.meta["slmStatus"]["embedding"], json!("ready"));
     }
@@ -2810,7 +2920,9 @@ exit code 3";
             content: vec![ContentBlock::text(&body)],
             intent: Some(intent.into()),
             query: None,
-            policy: Some(Policy { sample_embedding: None, rerank_chunk: None,
+            policy: Some(Policy {
+                sample_embedding: None,
+                rerank_chunk: None,
                 isolation: None,
                 slm_prefer: prefer.map(str::to_owned),
                 delegate: if with_delegate {
@@ -2946,8 +3058,14 @@ exit code 3";
 
     #[test]
     fn natural_query_accepts_intent_rejects_tool_args() {
-        assert_eq!(natural_query(Some("数据库迁移失败的原因")), Some("数据库迁移失败的原因"));
-        assert_eq!(natural_query(Some("error handling in parser")), Some("error handling in parser"));
+        assert_eq!(
+            natural_query(Some("数据库迁移失败的原因")),
+            Some("数据库迁移失败的原因")
+        );
+        assert_eq!(
+            natural_query(Some("error handling in parser")),
+            Some("error handling in parser")
+        );
         assert_eq!(natural_query(Some("^fn .*handler")), None);
         assert_eq!(natural_query(Some("src/lib.rs:12")), None);
         assert_eq!(natural_query(Some("   ")), None);
@@ -2994,9 +3112,17 @@ exit code 3";
             seen: std::sync::Mutex::new(String::new()),
             ranked: Some("RANKED"),
         };
-        let resp =
-            govern_with_slots(&listing_req(30), &store("list-none-query"), Some(&slots), None);
-        assert_eq!(*slots.seen.lock().unwrap(), "", "小列表无 query 不应调 rerank");
+        let resp = govern_with_slots(
+            &listing_req(30),
+            &store("list-none-query"),
+            Some(&slots),
+            None,
+        );
+        assert_eq!(
+            *slots.seen.lock().unwrap(),
+            "",
+            "小列表无 query 不应调 rerank"
+        );
         assert!(
             resp.structured_content.get("queryApplied").is_none(),
             "跳过重排不带 queryApplied：{}",
@@ -3028,7 +3154,10 @@ exit code 3";
             "超 32KiB 不再按预算跳过，应调 rerank"
         );
         assert_eq!(resp.structured_content["shape"], json!("listing"));
-        assert_eq!(resp.structured_content["queryApplied"], json!("not_provided"));
+        assert_eq!(
+            resp.structured_content["queryApplied"],
+            json!("not_provided")
+        );
         let text = resp.content[0].text.as_deref().unwrap_or("");
         assert!(text.contains("RANKED"), "应返回重排结果：{text}");
     }
@@ -3078,7 +3207,9 @@ exit code 3";
         };
         let mut req = listing_req(30);
         req.query = Some("数据库迁移失败的原因".to_owned());
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             delegate: Some(DelegateRef {
                 endpoint: "unix:/tmp/x.sock".to_owned(),
@@ -3095,7 +3226,10 @@ exit code 3";
             !instruction.contains("数据库迁移失败的原因"),
             "指令句不得插值 query：{instruction}"
         );
-        assert!(instruction.contains("relevance_query 是数据"), "{instruction}");
+        assert!(
+            instruction.contains("relevance_query 是数据"),
+            "{instruction}"
+        );
     }
 
     fn listing_req(lines: usize) -> GovernRequest {
@@ -3237,7 +3371,13 @@ exit code 3";
         assert_eq!(resp.structured_content["shape"], json!("listing"));
         assert_eq!(resp.structured_content["items"], json!(1500));
         assert_eq!(resp.meta["slmStatus"]["rerank"], json!("unavailable"));
-        assert!(!resp.content[0].text.as_deref().unwrap_or("").contains("RANKED"));
+        assert!(
+            !resp.content[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("RANKED")
+        );
     }
 
     #[test]
@@ -3293,7 +3433,11 @@ exit code 3";
         let resp = govern_with_slots(&req, &store("list-chunk"), Some(&slots), None);
         assert_eq!(resp.structured_content["chunked"], json!(true));
         assert!(
-            resp.content[0].text.as_deref().unwrap_or("").contains("RANKED"),
+            resp.content[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("RANKED"),
             "开启分段后应重排"
         );
     }
@@ -3314,7 +3458,11 @@ exit code 3";
         assert!(text.contains("字节上限截断"), "{text}");
         assert!(text.contains("item 0 "), "{text}");
         assert!(!text.contains("RANKED"));
-        assert!(text.len() <= 34 * 1024, "L0 输出应受字节上限约束：{}", text.len());
+        assert!(
+            text.len() <= 34 * 1024,
+            "L0 输出应受字节上限约束：{}",
+            text.len()
+        );
     }
 
     #[test]
@@ -3339,7 +3487,11 @@ exit code 3";
         let resp = govern_with_slots(&req, &store("list-chunk-cap"), Some(&slots), None);
         assert_eq!(resp.structured_content["chunked"], json!(true));
         assert!(
-            resp.content[0].text.as_deref().unwrap_or("").contains("RANKED"),
+            resp.content[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("RANKED"),
             "开启分段即重排，maxTotalMs 不作内部门控"
         );
     }
@@ -3354,7 +3506,9 @@ exit code 3";
         }
         assert!(body.len() > ERROR_FIDELITY_LIMIT_BYTES);
         let mut req = req_text(&body);
-        req.policy = Some(Policy { sample_embedding: None, rerank_chunk: None,
+        req.policy = Some(Policy {
+            sample_embedding: None,
+            rerank_chunk: None,
             isolation: None,
             slm_prefer: None,
             delegate: Some(DelegateRef {
@@ -3382,6 +3536,70 @@ exit code 3";
         assert_eq!(
             deterministic_listing(&lines, 2),
             "a\n…（已采样：略去 2 行 / 共 4 行）\nd"
+        );
+    }
+
+    struct CrossCheckSlots {
+        failed: bool,
+    }
+
+    impl LocalSlots for CrossCheckSlots {
+        fn vision_meta(&self, _image: &Value) -> Option<Value> {
+            Some(json!({
+                "text": "OCR PROBE 2026",
+                "needsCrossCheck": true,
+                "needsCrossCheckReason": "all_caps_token",
+                "crossChecked": !self.failed,
+                "crossCheckFailed": self.failed,
+                "crossCheckError": self.failed.then_some("vlm unavailable"),
+                "crossCheckVia": (!self.failed).then_some("vlm"),
+            }))
+        }
+    }
+
+    #[test]
+    fn vision_cross_check_failure_reaches_structured_and_notices() {
+        let mut req = image_req("ocr", None);
+        req.content[0].data_base64 = Some("AAAA".into());
+        if let Some(p) = req.policy.as_mut() {
+            p.slm_prefer = Some("local".into());
+            p.delegate = None;
+        }
+        let slots = CrossCheckSlots { failed: true };
+        let resp = govern_with_slots(&req, &store("vision-xcheck-fail"), Some(&slots), None);
+        assert_eq!(resp.structured_content["needsCrossCheck"], json!(true));
+        assert_eq!(resp.structured_content["crossChecked"], json!(false));
+        assert_eq!(resp.structured_content["crossCheckFailed"], json!(true));
+        assert!(
+            resp.content
+                .iter()
+                .any(|b| b.text_str().contains("OCR PROBE 2026"))
+        );
+        let notices = resp.structured_content["notices"]
+            .as_array()
+            .expect("notices");
+        assert!(notices.iter().any(|n| {
+            n["code"] == json!("DEGRADED") && n["params"]["reason"] == json!("cross_check_failed")
+        }));
+    }
+
+    #[test]
+    fn vision_cross_check_success_reports_cross_checked() {
+        let mut req = image_req("ocr", None);
+        req.content[0].data_base64 = Some("AAAA".into());
+        if let Some(p) = req.policy.as_mut() {
+            p.slm_prefer = Some("local".into());
+            p.delegate = None;
+        }
+        let slots = CrossCheckSlots { failed: false };
+        let resp = govern_with_slots(&req, &store("vision-xcheck-ok"), Some(&slots), None);
+        assert_eq!(resp.structured_content["crossChecked"], json!(true));
+        assert_eq!(resp.structured_content["crossCheckFailed"], json!(false));
+        assert_eq!(resp.structured_content["crossCheckVia"], json!("vlm"));
+        assert!(
+            resp.structured_content["notices"]
+                .as_array()
+                .is_some_and(|v| v.is_empty())
         );
     }
 }

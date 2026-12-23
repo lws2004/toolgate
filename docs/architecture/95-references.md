@@ -387,7 +387,7 @@ crate），`[workspace.dependencies]` 直接依赖 18 个；默认构建依赖�
 | 最新版编译 | — | `cargo check` 8.9 s 通过（rustc 1.99.1） |
 | bus factor | 自研 | 1（近 45 天 152/156 提交来自单人） |
 
-**结论**：引擎层引入、编排层自研。`rusto-rs` 在速度、超长图鲁棒性、单二进制三项胜出；但表格结构两边都差（0.086 / 0.121，属版面/表格模型问题，换 OCR 引擎不解决），且它的长图能力来自 PP-OCRv6 内部分块，不是我们的空白带切点算法——超长图仍以 §5.3 切块兜底。`need_pixels` 判定、低置信第二引擎复核、多引擎降级链、`notices` 如实映射仍由 toolgate 编排层实现（§4.0a ②③④⑤）。bus factor 1 意味着它只作可选层引擎，不进关键路径。
+**结论**：2026-12-09 收敛为 `ocr-rusto-core` 唯一共享实现：引擎检测 / 识别、长图切块、重叠去重与低置信 / 易混 token 判定都在这一个 crate 中；`ocr-rusto` worker 与 toolgate daemon 都消费它，toolgate 不再复制这些算法。`rusto-rs` 在速度、超长图鲁棒性、单二进制三项胜出；但表格结构两边都差（0.086 / 0.121，属版面/表格模型问题，换 OCR 引擎不解决），且它的长图能力来自 PP-OCRv6 内部分块，不是空白带切点算法——超长图仍以 `ocr-rusto-core` 的 §5.3 切块兜底。`need_pixels` 判定、多引擎降级链、`notices` 如实映射与 toolgate 独有表格后处理由 toolgate 实现（§4.0a ②③④⑤）。bus factor 1 意味着 rusto-rs 只作可选层引擎，不进关键路径。
 
 **表格 worker 实测（2026-12-03，`toolgate-table` / PP-StructureV3）**：正文 §19.6「表格 / 文档结构」与 §4.0a ⑧ 的依据。方案为**子进程 worker**（不把 oar-ocr/ORT 编进 daemon）。构建：独立 crate `toolgate-table-worker`（排除出 workspace），release 二进制 38.6MB，构建 45.29s。模型清单与体积（`oar-ocr-core` registry 精确值，首次自动下载、用户只付一次）：`pp-doclayoutv3` 130.0MB + `slanext_wired` 367.7MB + `rt-detr-l_wired_table_cell_det` 129.3MB + `slanet_plus` 7.8MB + `pp-lcnet_x1_0_table_cls` 6.8MB + `pp-ocrv6_tiny_det/rec` 6.3MB ≈ **648MB**；aria2c 8 线程 30s 下完并逐个校验大小通过。识别：`05_table.png` 单次 **1.35s**（模型加载 + 推理），stdin/stdout JSON 协议通、`ok=true`；**但表格结构质量差**——合成图被识别成 2 列（实际 5 列），单元格内混入 OCR 原文竖线，不如纯文本 OCR。判定：链路可用、质量未达预期，真实文档表格需另测；默认构建 `cargo tree` 零 `oar-ocr`（主 daemon 不受影响）。
 

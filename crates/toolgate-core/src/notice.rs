@@ -141,6 +141,8 @@ pub enum DegradeReason {
     CompressionExceeded,
     /// 请求带了 query 但不像自然语言，排序退回通用意图串（§18.7）。
     NonNaturalQuery,
+    /// OCR 判定需要复核，但第二引擎不可用 / 失败（§4.0a ③⑤）。
+    CrossCheckFailed,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

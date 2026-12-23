@@ -16,71 +16,13 @@ use toolgate_core::slots::{
     SummarizeInput, VisionInput, VisionTask,
 };
 
+#[cfg(feature = "vision-native")]
+use crate::native_ocr::RustoOcrEngine;
+
 /// 上游 /v1/rerank 单请求文档上限（jina 服务 --rerank-max-documents 实测 1000）。
 const RERANK_BATCH_DOCUMENTS: usize = 1000;
 /// embedding 契约单请求文本上限（slots.rs validate 约束 1..=32）。
 const EMBEDDING_BATCH: usize = 32;
-
-/// 本地 OCR 引擎（§19.6 可选层 `vision-native`，默认关闭）。
-/// 引擎只做检测 + 识别；切块 / 复核 / 降级由 `toolgate_core::media::ocr` 编排。
-#[cfg(feature = "vision-native")]
-mod native_ocr {
-    use std::sync::Mutex;
-
-    use rusto::DetectTextBuilderExt;
-    use toolgate_core::media::ocr::{OcrEngine, OcrLine};
-
-    pub struct RustoEngine {
-        inner: Mutex<rusto::RustO>,
-    }
-
-    impl RustoEngine {
-        /// 初始化引擎；模型缺失时按 `parse_config_with_auto_download` 自动下载。
-        /// 失败返回 None（调用方降级到 HTTP VLM，§3.8）。
-        pub fn new() -> Option<Self> {
-            rusto::init();
-            let cfg = rusto::download::parse_config_with_auto_download(
-                r#"{"model":"ppocrv6-tiny"}"#,
-            )
-            .ok()?;
-            let engine = rusto::RustO::initialize(cfg).ok()?;
-            Some(Self {
-                inner: Mutex::new(engine),
-            })
-        }
-    }
-
-    impl OcrEngine for RustoEngine {
-        fn recognize(&self, bytes: &[u8]) -> Option<Vec<OcrLine>> {
-            let mut guard = self.inner.lock().ok()?;
-            let result = guard
-                .detect_text_builder(rusto::ImageSource::Bytes(bytes.to_vec()))
-                .run()
-                .ok()?;
-            match result {
-                rusto::DetectTextResult::Structured(lines) => Some(
-                    lines
-                        .into_iter()
-                        .map(|l| {
-                            let xs: Vec<f32> = l.box_points.iter().map(|p| p.0).collect();
-                            let ys: Vec<f32> = l.box_points.iter().map(|p| p.1).collect();
-                            let x0 = xs.iter().copied().fold(f32::MAX, f32::min);
-                            let x1 = xs.iter().copied().fold(f32::MIN, f32::max);
-                            let y0 = ys.iter().copied().fold(f32::MAX, f32::min);
-                            let y1 = ys.iter().copied().fold(f32::MIN, f32::max);
-                            OcrLine {
-                                text: l.text,
-                                score: l.score,
-                                bbox: [x0, y0, x1 - x0, y1 - y0],
-                            }
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            }
-        }
-    }
-}
 
 /// 表格结构 worker 的代理（§19.6 可选层 `vision-native-table`，方案：子进程 worker）。
 ///
@@ -218,7 +160,7 @@ pub struct LocalSlotBackend {
     /// 懒加载的本地 OCR 引擎（§19.6 可选层）：首次 vision 调用才初始化，
     /// 不阻塞 daemon 启动；None 表示不可用，降级到 HTTP VLM。
     #[cfg(feature = "vision-native")]
-    ocr: Arc<std::sync::OnceLock<Option<Arc<native_ocr::RustoEngine>>>>,
+    ocr: Arc<std::sync::OnceLock<Option<Arc<RustoOcrEngine>>>>,
     /// 懒加载的表格结构引擎（§19.6 可选层）：首次遇到像表格的文本才初始化。
     #[cfg(feature = "vision-native-table")]
     table: Arc<std::sync::OnceLock<Option<Arc<native_table::WorkerTableEngine>>>>,
@@ -439,9 +381,7 @@ impl LocalSlots for LocalSlotBackend {
         }
         let mut scores = serde_json::Map::new();
         for (question, answer) in answers {
-            if !answer.probability.is_finite()
-                || !(0.0..=1.0).contains(&answer.probability)
-            {
+            if !answer.probability.is_finite() || !(0.0..=1.0).contains(&answer.probability) {
                 return None;
             }
             scores.insert(question, json!(answer.probability));
@@ -451,8 +391,8 @@ impl LocalSlots for LocalSlotBackend {
 
     /// 本地视觉识别（§4.0a ⑦）：image content part 由请求携带（data URI），daemon 不主动取字节。
     ///
-    /// 顺序（§4.0a ②④）：本地 OCR 引擎（切块 + 复核 + 表格编排）→ HTTP VLM `task=describe`。
-    /// 返回带元信息的结果（`tableStructured` / `tableVia`），供 govern 填 structuredContent。
+    /// 顺序（§4.0a ②③④）：本地 OCR → 待复核时 HTTP VLM `task=ocr` → 表格 / 文本路由；
+    /// 稀疏图不本地描述，交 govern 反向委派。返回带复核与表格元信息的结果供 govern 填 structuredContent。
     fn vision_meta(&self, image: &Value) -> Option<Value> {
         #[cfg(feature = "vision-native")]
         if let Some(bytes) = toolgate_core::media::ocr::decode_data_uri(image) {
@@ -462,7 +402,7 @@ impl LocalSlots for LocalSlotBackend {
             let local = self
                 .run(async move {
                     let engine = cell
-                        .get_or_init(|| native_ocr::RustoEngine::new().map(Arc::new))
+                        .get_or_init(|| RustoOcrEngine::new().map(Arc::new))
                         .clone()?;
                     #[cfg(feature = "vision-native-table")]
                     let table = table_cell
@@ -473,7 +413,9 @@ impl LocalSlots for LocalSlotBackend {
                         {
                             toolgate_core::media::ocr::run_ocr_with_table(
                                 &*engine,
-                                table.as_deref().map(|t| t as &dyn toolgate_core::media::ocr::TableEngine),
+                                table
+                                    .as_deref()
+                                    .map(|t| t as &dyn toolgate_core::media::ocr::TableEngine),
                                 &bytes,
                             )
                         }
@@ -509,7 +451,34 @@ impl LocalSlots for LocalSlotBackend {
                         "tableVia": "vlm",
                     }));
                 }
-                // ② 文本密集 → 本地 OCR 结果（已够准，省一次往返）。
+                // ② 待复核（低置信 / 易混短文本）→ 强制升 HTTP VLM 的 OCR 档。
+                //    复核成功返回 VLM 文本并标 crossChecked；不可用则保留本地文本，
+                //    明确标 crossCheckFailed，由 govern 写成 notices（§4.0a ③⑤）。
+                if out.needs_cross_check {
+                    if let Some(reviewed) = self.http_vlm_text(image, VisionTask::Ocr, false) {
+                        return Some(json!({
+                            "text": reviewed,
+                            "tableStructured": out.table_structured,
+                            "tableVia": out.table_via,
+                            "needsCrossCheck": true,
+                            "needsCrossCheckReason": out.needs_cross_check_reason,
+                            "crossChecked": true,
+                            "crossCheckFailed": false,
+                            "crossCheckVia": "vlm",
+                        }));
+                    }
+                    return Some(json!({
+                        "text": out.text,
+                        "tableStructured": out.table_structured,
+                        "tableVia": out.table_via,
+                        "needsCrossCheck": true,
+                        "needsCrossCheckReason": out.needs_cross_check_reason,
+                        "crossChecked": false,
+                        "crossCheckFailed": true,
+                        "crossCheckError": "vlm unavailable",
+                    }));
+                }
+                // ③ 文本密集 → 本地 OCR 结果（已够准，省一次往返）。
                 if dense {
                     return Some(json!({
                         "text": out.text,
@@ -517,7 +486,7 @@ impl LocalSlots for LocalSlotBackend {
                         "tableVia": out.table_via,
                     }));
                 }
-                // ③ 文本稀疏（照片 / 图表）→ 返回 None，交给 govern 走反向委派：
+                // ④ 文本稀疏（照片 / 图表）→ 返回 None，交给 govern 走反向委派：
                 //    图片描述默认由宿主会话模型做（更强），本地 VLM 只擅长 OCR。
             }
         }

@@ -18,6 +18,8 @@ use toolgate_core::govern::{GovernRequest, GovernResponse, LocalSlots, govern_wi
 
 mod delegate;
 mod local_slots;
+#[cfg(feature = "vision-native")]
+pub mod native_ocr;
 
 use delegate::HttpDelegate;
 use toolgate_core::capability::SlotBlocker;
@@ -330,12 +332,14 @@ fn route(method: &str, path: &str, body: &[u8], ctx: &ServerCtx) -> (u16, serde_
             Some(backend) => backend.verify(&slots),
             None => slots
                 .iter()
-                .map(|slot| serde_json::json!({
-                    "slot": slot.as_str(),
-                    "outcome": "skipped",
-                    "state": "declared",
-                    "reason": "未配置本地槽位客户端，无法执行验证",
-                }))
+                .map(|slot| {
+                    serde_json::json!({
+                        "slot": slot.as_str(),
+                        "outcome": "skipped",
+                        "state": "declared",
+                        "reason": "未配置本地槽位客户端，无法执行验证",
+                    })
+                })
                 .collect(),
         };
         return (200, serde_json::json!({ "ok": true, "results": results }));
@@ -357,7 +361,8 @@ fn route(method: &str, path: &str, body: &[u8], ctx: &ServerCtx) -> (u16, serde_
                     Some(&HttpDelegate),
                     &ctx.isolation,
                 );
-                let payload = serde_json::to_value(&resp).unwrap_or_else(|e| bad_req(&e.to_string()));
+                let payload =
+                    serde_json::to_value(&resp).unwrap_or_else(|e| bad_req(&e.to_string()));
                 let out_bytes = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
                 ctx.stats.record_govern(
                     body.len(),
@@ -393,7 +398,12 @@ fn partition_capabilities(details: Vec<serde_json::Value>) -> serde_json::Value 
     let mut missing = Vec::new();
     for detail in details {
         if detail.get("status").and_then(|v| v.as_str()) == Some("ready") {
-            available.push(detail.get("slot").cloned().unwrap_or(serde_json::Value::Null));
+            available.push(
+                detail
+                    .get("slot")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
         } else {
             missing.push(detail);
         }

@@ -82,8 +82,8 @@ decide 按内容判。classify 的判定须与体量自洽，否则退回确定�
 ② **长图必须先切块再识别**：高度超阈值的整图送检会被缩放失真到无法识别，必须按空白带切块、逐块识别、按序去重拼接（阈值与切点算法见 §5.3）。
 ③ **低置信 / 易混短文本强制第二引擎复核**：短文本含「数字夹字母」「全大写缩写」等易被图标污染的 token 时，即使快引擎置信度高也升专用 OCR 引擎复核，避免「自信读错」。
 ④ **多引擎降级链**：本地快引擎 → 专用 OCR → 语义模型（描述 / 兜底）→ 会话模型；上一档不可用或形状不符按 §3.8 / §3.11 降级并告警，不整体失败（OCR 无字时自动转描述档）。
-⑤ **输出如实映射**：每行 bbox、低置信、交叉复核失败、降级原因都进 `notices` / `structuredContent`，不得把「未复核 / 降级」结果当高置信返回（§4.6「不假装成功」）。
-⑥ **实现一律 Rust 原生，不引跨语言运行时**：OCR / 描述档的引擎与图像算法用 Rust crate 原生实现——图像解码 / 切块用 `image`（§19.6 默认层），OCR 引擎首选 `rusto-rs`（纯 Rust，可选层 `vision-native`，§19.6 / E.8），推理框架候选 candle / ort；VLM 经既有 HTTP 协议（`openai` / `anthropic` / `responses`）调用。**不得以 Python / Node 子进程或解释器承载**（§1.5 禁止层已含 GC 运行时，§19.3 单二进制）。本机 `~/.ocr-tool` 的 Python 实现仅作设计参考与算法来源，不进入运行依赖。
+⑤ **输出如实映射**：每行 bbox、低置信、交叉复核失败、降级原因都进 `notices` / `structuredContent`，不得把「未复核 / 降级」结果当高置信返回（§4.6「不假装成功」）。字段语义固定为：`needsCrossCheck` 表示待复核，`crossChecked` 只在第二引擎复核实际完成后才为 true；`needsCrossCheck=true` 必须先升第二引擎 OCR 档，失败时保留本地文本并记 `crossCheckFailed=true` + `DEGRADED(reason=cross_check_failed)`。
+⑥ **实现一律 Rust 原生，不引跨语言运行时**：OCR / 描述档统一复用 `ocr-rusto-core`（纯 Rust 共享 crate，OCR 引擎、长图切块、去重与低置信判定只有这一份实现），`vision-native` 可选层由它封装 `rusto-rs` 0.4.1；图像解码仍用 `image`（§19.6 默认层），推理框架候选 candle / ort；VLM 经既有 HTTP 协议（`openai` / `anthropic` / `responses`）调用。**不得以 Python / Node 子进程或解释器承载**（§1.5 禁止层已含 GC 运行时，§19.3 单二进制）。本机 `~/.ocr-tool` 的 Python 实现仅作设计参考与算法来源，不进入运行依赖；toolgate 不复制 `ocr-rusto-core` 已有算法。
 
 ⑦ **视觉默认经反向委派，daemon 不持有字节**：判定 `need_pixels=false` 时，本地 VLM 档只在
 请求**已显式携带** `dataBase64`（≤256 KiB）时可用——daemon 把该字节组装成 data URI 的 image
@@ -438,7 +438,7 @@ pub enum NormalizeLevel {
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
-pub enum DegradeReason { CapabilityMissing, UpstreamNoVision, LatencyOverBudget, LossyCompression, CompressionExceeded }
+pub enum DegradeReason { CapabilityMissing, UpstreamNoVision, LatencyOverBudget, LossyCompression, CompressionExceeded, NonNaturalQuery, CrossCheckFailed }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]

@@ -1157,14 +1157,14 @@ cargo build --release    # 产出一个可执行文件，无运行时依赖
 「本地常驻工具」的分发成本直接决定它会不会被真的装上去。
 
 **默认构建含视觉可选层（2026-12-03 起）**：`vision-native` / `vision-native-table` 已改为默认
-开启（用户要求「每次同步构建完整版」），因为 rusto-rs 是纯 Rust、不破坏单二进制（§19.3），
+开启（用户要求「每次同步构建完整版」），因为 `ocr-rusto-core` 及其 rusto-rs 引擎是纯 Rust、不破坏单二进制（§19.3），
 表格 worker 又是独立子进程、不进主二进制。**纯 L0 版仍可达**：`cargo build --release --no-default-features`
 构建，默认层依赖清单见 §19.6。**这个卖点对 `--no-default-features` 构建成立。** 带 SLM 的发行版需要模型后端：llama.cpp 是 C++ 动态库，MLX 是 Apple 框架，二者都会引入平台绑定。所以发行形态分三类：
 
 | 形态 | 内容 | 单二进制 | 适用 |
 |---|---|---|---|
 | 纯 L0 版 | 工具执行 + 机械治理（`--no-default-features`） | 是 | 第一期 macOS；不需要本地模型的部署 |
-| 默认版 | 纯 L0 + 本地 OCR（rusto-rs，纯 Rust） | 是 | 需要图片理解；默认构建即此形态 |
+| 默认版 | 纯 L0 + 本地 OCR（`ocr-rusto-core` / rusto-rs，纯 Rust） | 是 | 需要图片理解；默认构建即此形态 |
 | 带 SLM 版 | 主程序 + 模型后端 + 模型文件 | 否（两件套） | 需要理解与压缩的部署 |
 
 评估 Rust 原生推理（candle）作为第三条路径，若成熟可恢复单二进制。
@@ -1254,7 +1254,7 @@ cargo build --release    # 产出一个可执行文件，无运行时依赖
 | 外部模型协议客户端（openai / anthropic / responses / systemone / rerank / embedding） | HTTP 客户端库 `reqwest`（Cargo feature `external-protocols`） | **默认开启**（2026-12-03 起，与完整版构建一致）；`--no-default-features` 可关 | 默认层不引入 HTTP 客户端；但默认构建既已含视觉槽位，HTTP 模型槽位（vision/summarize/rerank 等）若缺此 feature 会全部 unavailable（实测踩坑），故并入默认 |
 | WebP 编码 | ffmpeg / cwebp 子进程 | 运行时检测命令是否存在（§10.2b） | 为约 3.5% 的体积收益引入 C 依赖不值得（§10.2b 的三条判据） |
 | fetch provider | 外部子进程（dsh-web-fetch / pi / opencli / moli / command） | `fetch.provider` 配置，默认 `none` | 取数能力由客户端生态提供，不内建网络栈 |
-| 视觉 / OCR 原生推理 | `rusto-rs`（纯 Rust OCR 引擎，PaddleOCR PP-OCRv6 权重）/ candle / ort | Cargo feature `vision-native`（**默认开启**，`--no-default-features` 可关） | rusto-rs 走纯 Rust `rusto-nn`、不引 C++/Python，保住单二进制（§19.3），实测优于本机 Python 栈且 bus factor 1（E.8）；ort 带 C/C++ 动态库且 2.0 仍 RC，稳定性未定（§4.0a 视觉约束⑥） |
+| 视觉 / OCR 原生推理 | `ocr-rusto-core`（共享 OCR 核心，封装 `rusto-rs` 0.4.1 引擎，PaddleOCR PP-OCRv6 权重）/ candle / ort | Cargo feature `vision-native`（**默认开启**，`--no-default-features` 可关） | 切块 / 去重 / 低置信判定复用 `ocr-rusto-core` 唯一实现；rusto-rs 走纯 Rust `rusto-nn`、不引 C++/Python，保住单二进制（§19.3），实测优于本机 Python 栈且 bus factor 1（E.8）；ort 带 C/C++ 动态库且 2.0 仍 RC，稳定性未定（§4.0a 视觉约束⑥） |
 | 表格 / 文档结构 | `toolgate-table` worker（PP-StructureV3：oar-ocr + ONNX Runtime） | **独立二进制、按需 spawn**（子进程 worker）；daemon 侧 `vision-native-table` feature 控制代理（**默认开启**） | 主 daemon 不含 oar-ocr/ORT，默认构建仍单二进制（§19.3）；ORT 的 native 崩溃只死 worker、daemon 存活降级（§18.1）；worker 缺失时自动下载一次、仍不可用则降级纯 OCR（§3.8）；worker crate 排除出 workspace（根 Cargo.toml `exclude`） |
 
 **禁止层**：agent 框架（ADR 0001）、数据库 / ORM、Web 框架、模板引擎、
@@ -1269,11 +1269,13 @@ GC 运行时、日志聚合客户端。它们会把「本地常驻小工具」�
 
 **可选层原生推理选型（视觉 / OCR）**：默认开启（`--no-default-features` 可关），不影响纯 L0 版（§19.3）。
 
-- `rusto-rs` **0.4.1**（2026-12-02 实测）：纯 Rust OCR 引擎（`rusto-nn` 运行时 + PaddleOCR PP-OCRv6 权重），默认模型 `ppocrv6-tiny` 约 7 MB、Apache-2.0。不引 C++/Python，保住单二进制（§19.3），**首选**。实测（本机 macOS arm64，10 张用例 + 12000px 长图，E.8）：平均 CER 0.015（本机 Python 栈 0.011）、速度快约 2 倍、12000px 长图一次过而本机栈 fast 档直接失败。代价是 bus factor 1（近 45 天 152/156 提交来自单人），按选型判据不进关键路径——只作可选层引擎，编排与降级由 toolgate 自持。
+- `ocr-rusto-core` **0.1.0**（2026-12-09 确认）：本机 `ocr-rusto` workspace 下的共享 crate，封装 `rusto-rs` **0.4.1**（2026-12-02 实测）并提供结构化 OCR 结果、长图切块、重叠去重、低置信 / 易混 token 判定与 JSON 协议适配。`rusto-rs` 是纯 Rust OCR 引擎（`rusto-nn` 运行时 + PaddleOCR PP-OCRv6 权重），默认模型 `ppocrv6-tiny` 约 7 MB、Apache-2.0。不引 C++/Python，保住单二进制（§19.3），**首选**。实测（本机 macOS arm64，10 张用例 + 12000px 长图，E.8）：平均 CER 0.015（本机 Python 栈 0.011）、速度快约 2 倍、12000px 长图一次过而本机栈 fast 档直接失败。代价是 bus factor 1（近 45 天 152/156 提交来自单人），按选型判据只作可选层引擎。
 - `candle-core` **0.11.1**（2026-11-14 查询 crates.io）：纯 Rust、默认 CPU 后端不引 C/C++ 绑定，能保住单二进制（§19.3）；但对 ONNX 格式支持有限，更适合 Transformer / safetensors 类模型。
 - `ort` **2.0.0-rc.15**（2026-11-14 查询 crates.io）：ONNX Runtime 的 Rust 绑定，能直接跑 RapidOCR 这类 ONNX 模型；但 `ort-sys` 会引入 C/C++ 动态库（破坏单二进制），且当前最新仍是 2.0 RC、稳定性未定，只能进可选层并标注风险。
 
-三者均按 §19.6 的版本纪律取注册表最新版、`cargo update` 单独提交；这是「参考本机 `~/.ocr-tool`」（§4.0a 视觉约束⑥）的 Rust 原生落点。**引擎只负责检测 / 识别；长图切块、低置信复核、多引擎降级与 `notices` 映射仍由 toolgate 编排层实现**（§4.0a ②③④⑤）。
+`rusto-rs` 另作为 `toolgate-daemon` 的 dev-dependency，仅供 `ocr_probe --layout` 实验探针使用，不进发行依赖树。
+
+rusto-rs / candle / ort 按 §19.6 的版本纪律取注册表最新版、`cargo update` 单独提交；这是「参考本机 `~/.ocr-tool`」（§4.0a 视觉约束⑥）的 Rust 原生落点。**引擎检测 / 识别与长图切块、去重、低置信判定由 `ocr-rusto-core` 唯一实现；toolgate 只负责多引擎降级、`notices` 映射与 toolgate 独有的表格后处理**（§4.0a ②③④⑤）。
 
 **表格 / 文档结构走独立 worker（子进程）**：PP-StructureV3（oar-ocr，ONNX Runtime）不进主 daemon，而是编成独立二进制 `toolgate-table`，由 daemon 按需 spawn、经 stdin/stdout JSON 调用。三层理由：① 主二进制保住单二进制（§19.3）；② ORT 的 native 崩溃只死 worker，daemon 降级（§18.1）；③ 是否启用由**运行时**决定（配置 / worker 是否存在），不是编译期写死。协议与降级：daemon 首次遇到「像表格的文本」才 spawn，worker 缺失则尝试下载一次（`TOOLGATE_TABLE_WORKER_URL` 可覆盖），仍不可用则保留纯 OCR 文本并如实告知（§4.0a ⑤）。
 

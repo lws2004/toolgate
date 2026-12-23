@@ -1,17 +1,9 @@
 //! 本地 OCR 编排层（§4.0a 视觉处理器 ②③④⑤ / §5.3 引擎编排）。
 //!
-//! 引擎只负责检测与识别；本模块负责长图切块、低置信复核判定、结果拼接与
-//! 如实映射所需的观测值。引擎本身（如 `rusto-rs`）属可选层，由调用方以
-//! [`OcrEngine`] 实现注入——core 不依赖任何推理后端（§19.6）。
+//! 引擎、切块、去重与低置信判定统一由 `ocr-rusto-core` 提供；本模块只定义
+//! 输出契约、复核结果映射与表格后处理，不依赖任何推理后端（§19.6）。
 
 use serde_json::{Value, json};
-
-/// 长图切块阈值（§4.0a ②）：高度超过即切块，否则整图直送会被等比缩放失真。
-pub const LONG_IMAGE_HEIGHT: u32 = 3000;
-/// 目标块高：切点在目标边界附近搜索，避免块过大再次触发缩放。
-pub const CHUNK_TARGET_HEIGHT: u32 = 1600;
-/// 相邻块重叠像素，降低切点落在文字行中间的概率。
-pub const CHUNK_OVERLAP: u32 = 40;
 
 /// 单行识别结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -32,7 +24,14 @@ pub struct OcrOutcome {
     pub elapsed_ms: u128,
     /// 是否需要第二引擎复核（§4.0a ③）。
     pub needs_cross_check: bool,
-    pub cross_check_reason: Option<String>,
+    pub needs_cross_check_reason: Option<String>,
+    /// 第二引擎复核是否已实际完成。
+    pub cross_checked: bool,
+    /// 需要复核但第二引擎不可用 / 失败。
+    pub cross_check_failed: bool,
+    pub cross_check_error: Option<String>,
+    /// 低于 `ocr-rusto-core::LOW_SCORE` 的行数，由引擎侧填充。
+    pub low_confidence_lines: usize,
     /// 文本是否已按表格形态产出。
     pub table_structured: bool,
     /// 表格来源：`char_markdown`（字符画表格直接规整）/ `model`（结构引擎）/ None。
@@ -46,24 +45,24 @@ impl OcrOutcome {
             "chunks": self.chunks,
             "elapsedMs": self.elapsed_ms,
             "lines": self.lines.len(),
-            "crossChecked": self.needs_cross_check,
-            "crossCheckReason": self.cross_check_reason,
-            "lowConfidenceLines": self.lines.iter().filter(|l| l.score < LOW_SCORE).count(),
+            "needsCrossCheck": self.needs_cross_check,
+            "needsCrossCheckReason": self.needs_cross_check_reason,
+            "crossChecked": self.cross_checked,
+            "crossCheckFailed": self.cross_check_failed,
+            "crossCheckError": self.cross_check_error,
+            "lowConfidenceLines": self.low_confidence_lines,
             "tableStructured": self.table_structured,
             "tableVia": self.table_via,
         })
     }
 }
 
-/// 低于此置信度视为低置信行（§4.0a ⑤）。
-pub const LOW_SCORE: f32 = 0.60;
-
-/// OCR 引擎抽象：实现方负责检测 + 识别，返回逐行结果。
+/// OCR 引擎抽象：实现方返回完整 OCR 产物。
 ///
-/// 引擎不做切块、不复核、不降级——这些由本模块的 [`run_ocr`] 编排。
+/// 长图切块、重叠去重与低置信 / 易混 token 判定属于 `ocr-rusto-core`，本模块不再实现。
 pub trait OcrEngine: Send + Sync {
     /// 识别单张图片字节；None 表示引擎不可用或识别失败（调用方降级）。
-    fn recognize(&self, bytes: &[u8]) -> Option<Vec<OcrLine>>;
+    fn recognize(&self, bytes: &[u8]) -> Option<OcrOutcome>;
 }
 
 /// 表格 / 文档结构引擎抽象（§19.6 可选层 `vision-native-table`）。
@@ -79,10 +78,7 @@ pub trait TableEngine: Send + Sync {
 /// 这类表格的 OCR 文本本身就是 Markdown 表格，**不该送结构引擎**——SLANet 看到的是
 /// 「一堆竖线字符」，反而会把正确结构推断坏（实测 4 列被识别成 2 列）。直接规整即可。
 pub fn is_char_table(text: &str) -> bool {
-    text.lines()
-        .filter(|l| l.matches('|').count() >= 2)
-        .count()
-        >= 2
+    text.lines().filter(|l| l.matches('|').count() >= 2).count() >= 2
 }
 
 /// 是否为「空白对齐表格」：≥4 行有相同列数（≥2 列），且不是字符画表格。
@@ -139,11 +135,7 @@ fn group_rows(lines: &[OcrLine]) -> Vec<Vec<&OcrLine>> {
 /// 比纯文本列数可靠——空白对齐表格的单元格常被识别成独立行，文本里看不出列。
 pub fn looks_like_aligned_table_lines(lines: &[OcrLine]) -> bool {
     let rows = group_rows(lines);
-    let counts: Vec<usize> = rows
-        .iter()
-        .map(|r| r.len())
-        .filter(|&c| c >= 2)
-        .collect();
+    let counts: Vec<usize> = rows.iter().map(|r| r.len()).filter(|&c| c >= 2).collect();
     if counts.len() < 3 {
         return false;
     }
@@ -303,7 +295,10 @@ pub fn normalize_markdown_table(text: &str) -> String {
     }
     // 删除全空列（VLM 偶尔多给一列空单元格，如 `| | 键盘 | 2 |`）。
     let keep: Vec<usize> = (0..ncols)
-        .filter(|&c| rows.iter().any(|r| r.get(c).is_some_and(|v| !v.trim().is_empty())))
+        .filter(|&c| {
+            rows.iter()
+                .any(|r| r.get(c).is_some_and(|v| !v.trim().is_empty()))
+        })
         .collect();
     let ncols = keep.len().max(1);
     let mut out = String::new();
@@ -384,164 +379,14 @@ fn column_count(line: &str) -> usize {
 
 /// 结构引擎产物是否真的含表格：防止误触发把好文本换成垃圾（§4.0a ⑤ 不假装成功）。
 fn is_structured_table(md: &str) -> bool {
-    md.contains("<table")
-        || md.lines()
-            .filter(|l| l.matches('|').count() >= 2)
-            .count()
-            >= 2
+    md.contains("<table") || md.lines().filter(|l| l.matches('|').count() >= 2).count() >= 2
 }
 
-/// 把长图按空白带切成多块（§4.0a ② / §5.3）。
+/// 编排一次 OCR：切块 / 去重 / 复核判定由 `ocr-rusto-core` 在引擎侧完成，这里只透传。
 ///
-/// 切点选法：逐行计算相邻像素差的能量，在每个目标边界附近的搜索窗内取能量最低
-/// （最接近空白带）的行。返回 None 表示高度未超阈值或解码失败——调用方应整图直送。
-pub fn chunk_long_image(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = (img.width(), img.height());
-    if h <= LONG_IMAGE_HEIGHT || w == 0 {
-        return None;
-    }
-    let gray = img.to_luma8();
-    // 每行能量：相邻像素差的绝对值之和，越低越接近空白带。
-    let energy: Vec<u64> = (0..h)
-        .map(|y| {
-            (1..w)
-                .map(|x| {
-                    let a = gray.get_pixel(x - 1, y)[0] as i32;
-                    let b = gray.get_pixel(x, y)[0] as i32;
-                    (a - b).unsigned_abs() as u64
-                })
-                .sum()
-        })
-        .collect();
-
-    let cuts = pick_cuts(&energy, h);
-    let mut parts = Vec::with_capacity(cuts.len() + 1);
-    let mut start = 0u32;
-    for cut in cuts.iter().copied().chain(std::iter::once(h)) {
-        if cut <= start {
-            continue;
-        }
-        let end = cut.min(h);
-        let piece = img.crop_imm(0, start, w, end - start);
-        let mut buf = Vec::new();
-        let mut cursor = std::io::Cursor::new(&mut buf);
-        piece.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
-        parts.push(buf);
-        // 下一块从切点回退 overlap，避免切点切在文字行中间。
-        start = end.saturating_sub(CHUNK_OVERLAP).max(start + 1);
-    }
-    if parts.len() <= 1 { None } else { Some(parts) }
-}
-
-/// 在能量序列上选切点：目标块高 `CHUNK_TARGET_HEIGHT`，搜索窗 ±target/2。
-fn pick_cuts(energy: &[u64], height: u32) -> Vec<u32> {
-    let target = CHUNK_TARGET_HEIGHT;
-    let half_win = target / 2;
-    let mut cuts = Vec::new();
-    let mut pos = target;
-    while pos + half_win < height {
-        let lo = pos.saturating_sub(half_win).max(1);
-        let hi = (pos + half_win).min(height - 1);
-        if lo >= hi {
-            break;
-        }
-        // 取搜索窗内能量最低的行作切点。
-        let best = (lo..=hi)
-            .min_by_key(|&y| energy.get(y as usize).copied().unwrap_or(u64::MAX))
-            .unwrap_or(pos);
-        if cuts.last().is_none_or(|&prev| best > prev + half_win) {
-            cuts.push(best);
-        }
-        pos = best + target;
-    }
-    cuts
-}
-
-/// 低置信 / 易混短文本的复核判定（§4.0a ③）。
-///
-/// 触发条件（任一）：短文本含「数字夹字母」或「全大写缩写」这类易被图标污染的
-/// token，或存在低于 [`LOW_SCORE`] 的行。返回复核原因。
-pub fn needs_cross_check(lines: &[OcrLine]) -> Option<String> {
-    if lines.is_empty() {
-        return None;
-    }
-    if lines.iter().any(|l| l.score < LOW_SCORE) {
-        return Some("low_score".to_owned());
-    }
-    let total_chars: usize = lines.iter().map(|l| l.text.chars().count()).sum();
-    let short = lines.len() <= 3 && total_chars <= 60;
-    if !short {
-        return None;
-    }
-    let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
-    if has_digit_letter_mix(&text) {
-        return Some("digit_letter_mix".to_owned());
-    }
-    if has_all_caps_token(&text) {
-        return Some("all_caps_token".to_owned());
-    }
-    None
-}
-
-/// 数字与字母相邻（如 `6PTC`、`SN1001`）。
-fn has_digit_letter_mix(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    chars.windows(2).any(|w| {
-        (w[0].is_ascii_digit() && w[1].is_ascii_alphabetic())
-            || (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
-    })
-}
-
-/// 连续 ≥2 个大写字母的 token（如 `PTC`、`GB`）。
-fn has_all_caps_token(s: &str) -> bool {
-    s.split(|c: char| !c.is_ascii_uppercase())
-        .any(|tok| tok.len() >= 2)
-}
-
-/// 编排一次 OCR：切块（如需）→ 逐块识别 → 去重拼接 → 复核判定。
-///
-/// 返回 None 表示引擎不可用或所有块都无文字（调用方按 §3.8 降级）。
+/// 返回 None 表示引擎不可用或识别无结果（调用方按 §3.8 降级）。
 pub fn run_ocr(engine: &dyn OcrEngine, bytes: &[u8]) -> Option<OcrOutcome> {
-    let start = std::time::Instant::now();
-    let mut lines: Vec<OcrLine> = Vec::new();
-    let mut chunks = 0usize;
-
-    match chunk_long_image(bytes) {
-        Some(parts) => {
-            for part in &parts {
-                chunks += 1;
-                if let Some(mut ls) = engine.recognize(part) {
-                    lines.append(&mut ls);
-                }
-            }
-        }
-        None => {
-            chunks = 1;
-            lines = engine.recognize(bytes)?;
-        }
-    }
-
-    if lines.is_empty() {
-        return None;
-    }
-    let lines = dedup_overlap(lines);
-    let text = lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let cross = needs_cross_check(&lines);
-    Some(OcrOutcome {
-        text,
-        lines,
-        chunks,
-        elapsed_ms: start.elapsed().as_millis(),
-        needs_cross_check: cross.is_some(),
-        cross_check_reason: cross,
-        table_structured: false,
-        table_via: None,
-    })
+    engine.recognize(bytes)
 }
 
 /// 编排一次「OCR + 可选表格结构」：先 OCR，若结果像表格且表格引擎可用，
@@ -580,7 +425,8 @@ pub fn run_ocr_with_table(
     // ③ 兜底：复杂表格交结构引擎；小图先放大提升细线/小字检测。
     if let Some(engine) = table
         && (looks_like_aligned_table(&out.text) || looks_like_aligned_table_lines(&out.lines))
-        && let Some(md) = engine.recognize_structure(&upscale_for_ocr(bytes).unwrap_or_else(|| bytes.to_vec()))
+        && let Some(md) =
+            engine.recognize_structure(&upscale_for_ocr(bytes).unwrap_or_else(|| bytes.to_vec()))
         && is_structured_table(&md)
     {
         out.text = md;
@@ -588,20 +434,6 @@ pub fn run_ocr_with_table(
         out.table_via = Some("model".to_owned());
     }
     Some(out)
-}
-
-/// 去掉切块重叠造成的相邻重复行。
-fn dedup_overlap(lines: Vec<OcrLine>) -> Vec<OcrLine> {
-    let mut out: Vec<OcrLine> = Vec::with_capacity(lines.len());
-    for line in lines {
-        let dup = out
-            .last()
-            .is_some_and(|prev| prev.text.trim() == line.text.trim() && !line.text.trim().is_empty());
-        if !dup {
-            out.push(line);
-        }
-    }
-    out
 }
 
 /// 从 image content part（data URI）解出图片字节。
@@ -637,8 +469,28 @@ mod tests {
 
     struct Fake(Vec<OcrLine>);
     impl OcrEngine for Fake {
-        fn recognize(&self, _bytes: &[u8]) -> Option<Vec<OcrLine>> {
-            Some(self.0.clone())
+        fn recognize(&self, _bytes: &[u8]) -> Option<OcrOutcome> {
+            let text = self
+                .0
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let low = self.0.iter().filter(|l| l.score < 0.60).count();
+            Some(OcrOutcome {
+                text,
+                lines: self.0.clone(),
+                chunks: 1,
+                elapsed_ms: 0,
+                needs_cross_check: false,
+                needs_cross_check_reason: None,
+                cross_checked: false,
+                cross_check_failed: false,
+                cross_check_error: None,
+                low_confidence_lines: low,
+                table_structured: false,
+                table_via: None,
+            })
         }
     }
 
@@ -646,11 +498,8 @@ mod tests {
     fn decodes_data_uri_bytes() {
         let img = image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]));
         let mut buf = Vec::new();
-        img.write_to(
-            &mut std::io::Cursor::new(&mut buf),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
         let v = json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } });
@@ -664,82 +513,13 @@ mod tests {
     }
 
     #[test]
-    fn short_image_is_not_chunked() {
-        // 1x1 PNG：未超长图阈值，返回 None（整图直送）。
-        let mut buf = Vec::new();
-        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0]));
-        img.write_to(
-            &mut std::io::Cursor::new(&mut buf),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        assert!(chunk_long_image(&buf).is_none());
-    }
-
-    #[test]
-    fn long_image_is_chunked() {
-        let img = image::RgbImage::from_fn(8, LONG_IMAGE_HEIGHT + 200, |x, y| {
-            image::Rgb([(x * 30) as u8, (y % 256) as u8, 128])
-        });
-        let mut buf = Vec::new();
-        img.write_to(
-            &mut std::io::Cursor::new(&mut buf),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let parts = chunk_long_image(&buf).expect("长图应被切块");
-        assert!(parts.len() >= 2);
-    }
-
-    #[test]
-    fn low_score_triggers_cross_check() {
-        assert_eq!(
-            needs_cross_check(&[line("hello", 0.3)]).as_deref(),
-            Some("low_score")
-        );
-    }
-
-    #[test]
-    fn digit_letter_mix_triggers_cross_check() {
-        assert_eq!(
-            needs_cross_check(&[line("验证码 6PTC", 0.99)]).as_deref(),
-            Some("digit_letter_mix")
-        );
-    }
-
-    #[test]
-    fn all_caps_short_token_triggers_cross_check() {
-        assert_eq!(
-            needs_cross_check(&[line("GB", 0.95)]).as_deref(),
-            Some("all_caps_token")
-        );
-    }
-
-    #[test]
-    fn plain_long_text_does_not_trigger() {
-        let ls = vec![
-            line("这是一段普通的中文段落，不包含易混 token。", 0.98),
-            line("第二行同样是普通文本内容。", 0.97),
-            line("第三行也是。", 0.96),
-            line("第四行让总行数超过三行。", 0.95),
-        ];
-        assert_eq!(needs_cross_check(&ls), None);
-    }
-
-    #[test]
-    fn run_ocr_joins_and_flags() {
+    fn run_ocr_returns_engine_outcome() {
         let engine = Fake(vec![line("第一行", 0.99), line("第二行", 0.99)]);
         let out = run_ocr(&engine, b"not-an-image").expect("引擎有结果");
         assert_eq!(out.text, "第一行\n第二行");
         assert_eq!(out.chunks, 1);
         assert!(!out.needs_cross_check);
-    }
-
-    #[test]
-    fn run_ocr_dedups_overlap() {
-        let engine = Fake(vec![line("重复行", 0.9), line("重复行", 0.9)]);
-        let out = run_ocr(&engine, b"x").expect("引擎有结果");
-        assert_eq!(out.lines.len(), 1);
+        assert_eq!(out.low_confidence_lines, 0);
     }
 
     #[test]
@@ -750,13 +530,20 @@ mod tests {
             chunks: 1,
             elapsed_ms: 5,
             needs_cross_check: true,
-            cross_check_reason: Some("low_score".to_owned()),
+            needs_cross_check_reason: Some("low_score".to_owned()),
+            cross_checked: true,
+            cross_check_failed: false,
+            cross_check_error: None,
+            low_confidence_lines: 1,
             table_structured: false,
             table_via: None,
         };
         let meta = out.to_meta();
         assert_eq!(meta["lowConfidenceLines"], json!(1));
+        assert_eq!(meta["needsCrossCheck"], json!(true));
+        assert_eq!(meta["needsCrossCheckReason"], json!("low_score"));
         assert_eq!(meta["crossChecked"], json!(true));
+        assert_eq!(meta["crossCheckFailed"], json!(false));
     }
 
     #[test]
@@ -831,7 +618,11 @@ mod tests {
             line("| 键盘 | 2 |", 0.9),
         ]);
         let out = run_ocr_with_table(&ocr, Some(&engine), b"x").unwrap();
-        assert_eq!(engine.0.load(Ordering::SeqCst), 0, "字符画表格不应调结构引擎");
+        assert_eq!(
+            engine.0.load(Ordering::SeqCst),
+            0,
+            "字符画表格不应调结构引擎"
+        );
         assert_eq!(out.table_via.as_deref(), Some("char_markdown"));
         assert!(out.text.starts_with("| 项目 | 数量 |"));
         assert!(out.text.contains("| 键盘 | 2 |"));

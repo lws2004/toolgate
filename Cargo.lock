@@ -843,6 +843,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocr-rusto-core"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rusto-rs",
+ "serde_json",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1410,6 +1419,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ocr-rusto-core",
  "rusto-rs",
  "serde",
  "serde_json",
