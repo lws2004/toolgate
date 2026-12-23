@@ -20,3 +20,9 @@
 
 # Python 缓存
 __pycache__/
+
+# 本地运行期与 ACP 测试产物
+/.dsh-acp/
+/.context-blind-20261210/
+/context-blind-20261210/
+*.pid
